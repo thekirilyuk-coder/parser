@@ -400,21 +400,31 @@ def _build_free_table(rows: list[list[Chunk]], short_rules: list[Rule], page, co
     allc = [c for r in rows for c in r]
     t = Table(page)
     t.ruled = False
-    x_left = min(c.x0 for c in allc) - 1
-    x_right = max(max(c.x1 for c in allc), max((r.x1 for r in short_rules), default=0)) + 1
+    segs = [(a, b) for r in short_rules for a, b in r.segs]
+
+    # надпись по центру под/над линией (подпись, название стороны) — выравниваем по центру линии
+    for c in allc:
+        c._seg = None
+        for a, b in segs:
+            if a - 2 <= c.x0 and c.x1 <= b + 2 and c.x0 - a > 6 and abs((c.x0 + c.x1) / 2 - (a + b) / 2) < 4:
+                c._seg = (a, b)
+                break
+    free = [c for c in allc if c._seg is None]
+
+    x_left = min([c.x0 for c in allc] + [a for a, _ in segs]) - 1
+    x_right = max(max(c.x1 for c in allc), max((b for _, b in segs), default=0)) + 1
     if content_right:
         x_right = max(x_right, content_right)   # запас справа, чтобы текст не переносился
     # колонки — по левым краям текста (широкие надписи потом растягиваются на несколько колонок)
-    starts = _cluster([c.x0 for c in allc], 8.0)
-    edges = [min(c.x0 for c in allc if abs(c.x0 - x) <= 8) - 1.5 for x in starts]
+    starts = _cluster([c.x0 for c in free], 8.0) if free else []
+    edges = [min(c.x0 for c in free if abs(c.x0 - x) <= 8) - 1.5 for x in starts]
     edges = [e for e in edges if e > x_left + 6]
-    for r in short_rules:      # начало и конец линии для подписи тоже задают колонки
-        for a, b in r.segs:
-            if x_left + 10 < a < x_right - 10 and all(abs(a - e) > 8 for e in edges):
-                edges.append(a)
-            crosses = any(c.x0 < b - 1 and c.x1 > b + 1 for c in allc)
-            if x_left + 10 < b < x_right - 10 and not crosses and all(abs(b - e) > 3 for e in edges):
-                edges.append(b + 0.5)
+    for a, b in segs:      # начало и конец линии для подписи тоже задают колонки
+        if x_left + 6 < a < x_right - 6 and all(abs(a - e) > 3 for e in edges):
+            edges.append(a)
+        crosses = any(c.x0 < b - 1 and c.x1 > b + 1 for c in free)
+        if x_left + 6 < b < x_right - 6 and not crosses and all(abs(b - e) > 3 for e in edges):
+            edges.append(b + 0.5)
     edges = sorted(edges)
     t.edges = [x_left] + edges + [x_right]
     ncol = len(t.edges) - 1
@@ -437,10 +447,14 @@ def _build_free_table(rows: list[list[Chunk]], short_rules: list[Rule], page, co
         row = {"top": top, "bottom": bottom, "cells": defaultdict(list), "span": {}, "vmerge": set(),
                "bottom_border": {}, "top_border": {}}
         for c in r:
-            ci = col_of(c.x0 + 1)
+            if getattr(c, "_seg", None):
+                a, b = c._seg
+                ci, cj = col_of(a + 1), col_of(b - 1)
+            else:
+                ci, cj = col_of(c.x0 + 1), col_of(c.x1 - 1)
             row["cells"][ci].append(c)
-            cj = col_of(c.x1 - 1)
-            if cj > ci and not any(col_of(o.x0 + 1) in range(ci + 1, cj + 1) for o in r if o is not c):
+            if cj > ci and not any(col_of(o.x0 + 1) in range(ci + 1, cj + 1) for o in r
+                                   if o is not c and not getattr(o, "_seg", None)):
                 row["span"][ci] = max(row["span"].get(ci, 1), cj - ci + 1)
         for ru in rl:
             for ci in range(ncol):
