@@ -7,7 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py fixes.py exact.py ./
+COPY app.py fixes.py exact.py structured.py ooxml_order.py ./
+COPY fonts ./fonts
 
 # Запуск не от администратора
 RUN useradd --create-home --uid 10001 appuser

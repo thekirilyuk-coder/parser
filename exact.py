@@ -34,6 +34,89 @@ class FontInfo:
         self.data = data          # готовый файл шрифта для встраивания (или None)
 
 
+import os as _os
+
+_FALLBACK_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "fonts")
+
+
+def _fallback_for(name: str) -> str | None:
+    n = name.lower()
+    w = "Bold" if any(k in n for k in ("bold", "black", "heavy", "semibold", "demi")) else \
+        "Medium" if "medium" in n else "Regular"
+    path = _os.path.join(_FALLBACK_DIR, f"Inter-{w}.otf")
+    return path if _os.path.exists(path) else None
+
+
+def _fill_missing_glyphs(font, fallback_path: str) -> int:
+    """Дописывает в урезанный шрифт из PDF буквы, которых в нём нет (ё, Ъ, …), из запасного шрифта.
+    Размер подгоняется по высоте заглавных букв, чтобы новые буквы не выделялись."""
+    from fontTools.pens.cu2quPen import Cu2QuPen
+    from fontTools.pens.transformPen import TransformPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.pens.boundsPen import BoundsPen
+    from fontTools.ttLib import TTFont
+
+    fb = TTFont(fallback_path)
+    fb_cmap, fb_gs = fb.getBestCmap(), fb.getGlyphSet()
+    cmap = font.getBestCmap() or {}
+    gs = font.getGlyphSet()
+
+    def cap_height(cm, glyphset):
+        for ch in "HНIОEЕ":
+            g = cm.get(ord(ch))
+            if g:
+                bp = BoundsPen(glyphset)
+                glyphset[g].draw(bp)
+                if bp.bounds:
+                    return bp.bounds[3]
+        return None
+
+    h_src, h_fb = cap_height(cmap, gs), cap_height(fb_cmap, fb_gs)
+    scale = (h_src / h_fb) if h_src and h_fb else font["head"].unitsPerEm / fb["head"].unitsPerEm
+
+    glyf, hmtx = font["glyf"], font["hmtx"]
+
+    def empty(gname):
+        try:
+            g = glyf[gname]          # обращение через [] распаковывает букву
+        except KeyError:
+            return True
+        return g.numberOfContours == 0
+
+    # нет в таблице символов, либо есть, но буква пустая (в PDF встроены только использованные буквы)
+    missing = [cp for cp in fb_cmap
+               if not chr(cp).isspace() and (cp not in cmap or empty(cmap[cp]))]
+    if not missing:
+        return 0
+    order = font.getGlyphOrder()
+    added = 0
+    for cp in missing:
+        gname = cmap.get(cp) or f"uni{cp:04X}"
+        pen = TTGlyphPen(None)
+        try:
+            fb_gs[fb_cmap[cp]].draw(TransformPen(Cu2QuPen(pen, 1.0, reverse_direction=True), (scale, 0, 0, scale, 0, 0)))
+            glyph = pen.glyph()
+        except Exception:
+            continue
+        glyf[gname] = glyph
+        if gname not in order:
+            order.append(gname)
+        glyph.recalcBounds(glyf)
+        adv = round(fb_gs[fb_cmap[cp]].width * scale)
+        hmtx.metrics[gname] = (adv, getattr(glyph, "xMin", 0))
+        added += 1
+        for t in font["cmap"].tables:
+            if t.isUnicode() and (cp <= 0xFFFF or t.format in (12, 13)):
+                t.cmap[cp] = gname
+    font.setGlyphOrder(order)
+    glyf.glyphOrder = order
+    if "post" in font:
+        font["post"].formatType = 3.0
+    font["maxp"].numGlyphs = len(order)
+    font["hhea"].numberOfHMetrics = len(order)
+    return added
+
+
 def _fix_font_for_word(buf: bytes, family: str) -> bytes | None:
     """Дописывает в шрифт из PDF служебные таблицы, без которых Word его не примет."""
     from fontTools.fontBuilder import FontBuilder
@@ -59,6 +142,12 @@ def _fix_font_for_word(buf: bytes, family: str) -> bytes | None:
         font["OS/2"].fsType = 0
     if "post" not in font:
         fb.setupPost()
+    fallback = _fallback_for(family)
+    if fallback:
+        try:
+            _fill_missing_glyphs(font, fallback)
+        except Exception:
+            pass   # если не вышло — встраиваем как есть
     out = io.BytesIO()
     font.save(out)
     return out.getvalue()
@@ -129,7 +218,17 @@ def _embed_fonts_into_docx(path: str, fonts: dict[str, FontInfo]) -> None:
 
     st = files["word/settings.xml"].decode()
     if "embedTrueTypeFonts" not in st:
-        st = re.sub(r"(<w:settings[^>]*>)", r"\1<w:embedTrueTypeFonts/>", st, count=1)
+        # по стандарту метка идёт после этих элементов настроек
+        before = ["writeProtection", "view", "zoom", "removePersonalInformation", "removeDateAndTime",
+                  "doNotDisplayPageBoundaries", "displayBackgroundShape", "printPostScriptOverText",
+                  "printFractionalCharacterWidth", "printFormsData"]
+        pos = None
+        for tag in before:
+            for m in re.finditer(r"<w:%s\b[^>]*?(/>|>.*?</w:%s>)" % (tag, tag), st, flags=re.S):
+                pos = max(pos or 0, m.end())
+        if pos is None:
+            pos = re.search(r"<w:settings[^>]*>", st).end()
+        st = st[:pos] + "<w:embedTrueTypeFonts/>" + st[pos:]
     files["word/settings.xml"] = st.encode()
 
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -335,6 +434,8 @@ def convert_exact(pdf_path: str, docx_path: str, password: str | None = None,
                 for chunk in _chunks(line):
                     _add_text(doc, chunk, fonts)
 
+    from ooxml_order import normalize_document
+    normalize_document(doc)   # порядок элементов по стандарту — иначе Word может не открыть файл
     doc.save(docx_path)
     if embed_fonts:
         _embed_fonts_into_docx(docx_path, fonts)

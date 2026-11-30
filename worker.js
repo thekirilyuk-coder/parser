@@ -1,4 +1,4 @@
-// Фоновый поток: здесь в браузере запускается Python (Pyodide) и библиотека pdf2docx.
+// Фоновый поток: здесь в браузере запускается Python (Pyodide) и конвертер PDF → Word.
 // Ни один файл не уходит на сервер — всё считается на компьютере пользователя.
 
 const PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v0.29.5/full/";
@@ -9,8 +9,9 @@ const VERSION = new URL(self.location.href).searchParams.get("v") || Date.now();
 const WHEELS = [
   "wheels/pymupdf-1.28.2-cp313-abi3-pyemscripten_2025_0_wasm32.whl",
   "wheels/python_docx-1.2.0-py3-none-any.whl",
-  "wheels/pdf2docx-0.5.13-py3-none-any.whl",
 ].map((w) => new URL(w, BASE).href);
+const PY_FILES = ["structured.py", "exact.py", "ooxml_order.py"];
+const FONT_FILES = ["fonts/Inter-Regular.otf", "fonts/Inter-Medium.otf", "fonts/Inter-Bold.otf"];
 
 const say = (type, data = {}) => self.postMessage({ type, ...data });
 
@@ -21,32 +22,32 @@ async function init() {
   const py = await loadPyodide({ indexURL: PYODIDE_URL });
 
   say("progress", { text: "Загружаю библиотеки…", pct: 30 });
-  await py.loadPackage(["numpy", "opencv-python", "lxml", "fonttools", "typing-extensions"]);
+  await py.loadPackage(["lxml", "fonttools", "typing-extensions"]);
 
   say("progress", { text: "Загружаю конвертер…", pct: 70 });
   await py.loadPackage(WHEELS);
 
-  for (const f of ["fixes.py", "exact.py"]) {
+  for (const f of PY_FILES) {
     const code = await (await fetch(new URL(f + "?v=" + VERSION, BASE), { cache: "no-cache" })).text();
     py.FS.writeFile("/home/pyodide/" + f, code);
+  }
+  py.FS.mkdirTree("/home/pyodide/fonts");
+  for (const f of FONT_FILES) {
+    const buf = new Uint8Array(await (await fetch(new URL(f + "?v=" + VERSION, BASE))).arrayBuffer());
+    py.FS.writeFile("/home/pyodide/" + f, buf);
   }
 
   await py.runPythonAsync(`
 import sys, logging
 sys.path.insert(0, "/home/pyodide")
-import fixes; fixes.apply()
-from pdf2docx import Converter
+from structured import convert_structured
 from exact import convert_exact
 logging.getLogger().setLevel(logging.ERROR)
 
-def convert(src, dst, password=None, mode="exact"):
+def convert(src, dst, password=None, mode="word"):
     if mode == "exact":
         return convert_exact(src, dst, password=password)
-    cv = Converter(src, password=password)
-    try:
-        cv.convert(dst)
-    finally:
-        cv.close()
+    return convert_structured(src, dst, password=password)
 `);
   say("progress", { text: "Готово к работе", pct: 100 });
   return py;
@@ -61,7 +62,7 @@ self.onmessage = async (e) => {
     say("progress", { id, text: `Конвертирую «${name}»…`, pct: null });
     py.FS.writeFile("/tmp/in.pdf", new Uint8Array(bytes));
     const convert = py.globals.get("convert");
-    convert("/tmp/in.pdf", "/tmp/out.docx", password || null, mode || "exact");
+    convert("/tmp/in.pdf", "/tmp/out.docx", password || null, mode || "word");
     convert.destroy();
 
     const out = py.FS.readFile("/tmp/out.docx");
@@ -73,6 +74,7 @@ self.onmessage = async (e) => {
     let msg = String(err && err.message ? err.message : err);
     if (/password|encrypted/i.test(msg)) msg = "PDF защищён паролем — введите пароль и попробуйте снова.";
     else if (/FileDataError|cannot open|broken|format error/i.test(msg)) msg = "Файл повреждён или это не PDF.";
+    else if (/не найден текст/i.test(msg)) msg = "В этом PDF нет текста — похоже, это скан. Попробуйте режим «Точная копия».";
     else msg = "Не удалось сконвертировать: " + msg.split("\n").filter(Boolean).slice(-1)[0];
     say("error", { id, text: msg });
   }

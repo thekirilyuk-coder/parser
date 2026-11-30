@@ -19,6 +19,7 @@ from pdf2docx import Converter
 
 import fixes
 from exact import convert_exact
+from structured import convert_structured
 
 fixes.apply()  # исправление пробелов на переносах строк
 
@@ -99,8 +100,10 @@ async def convert(
     start: int = Query(0, ge=0, description="С какой страницы начать (с нуля)"),
     end: int | None = Query(None, ge=1, description="До какой страницы (не включая)"),
     password: str | None = Query(None, description="Пароль, если PDF защищён"),
-    mode: str = Query("exact", pattern="^(exact|flow)$",
-                      description="exact — как в оригинале (по координатам), flow — для редактирования (абзацы и таблицы)"),
+    mode: str = Query("word", pattern="^(word|exact|flow)$",
+                      description="word — обычный документ Word, похожий на PDF (по умолчанию); "
+                                  "exact — точная копия (строки по координатам); "
+                                  "flow — старый режим pdf2docx"),
     x_api_key: str | None = Header(None),
 ):
     _check_key(x_api_key)
@@ -131,7 +134,9 @@ async def convert(
     log.info("[%s] конвертация %s (%.1f КБ)", job, file.filename, size / 1024)
 
     try:
-        if mode == "exact":
+        if mode == "word":
+            convert_structured(str(pdf_path), str(docx_path), password=password, start=start, end=end)
+        elif mode == "exact":
             convert_exact(str(pdf_path), str(docx_path), password=password, start=start, end=end)
         else:
             _convert_flow(str(pdf_path), str(docx_path), password, start, end)

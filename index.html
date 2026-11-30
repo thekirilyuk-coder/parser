@@ -54,14 +54,14 @@
 
   <div class="modes" role="radiogroup" aria-label="Режим конвертации">
     <label class="mode">
-      <input type="radio" name="mode" value="exact" checked>
-      <b>Как в оригинале</b>
-      <span>Каждая строка на своём месте. Для договоров, бланков, выписок</span>
+      <input type="radio" name="mode" value="word" checked>
+      <b>Документ Word</b>
+      <span>Обычные абзацы и таблицы, которые удобно править. Выглядит как PDF</span>
     </label>
     <label class="mode">
-      <input type="radio" name="mode" value="flow">
-      <b>Для редактирования</b>
-      <span>Текст собирается в абзацы и таблицы. Вёрстка может сдвинуться</span>
+      <input type="radio" name="mode" value="exact">
+      <b>Точная копия</b>
+      <span>Каждая строка закреплена на своём месте. Править можно только построчно</span>
     </label>
   </div>
 
@@ -82,7 +82,7 @@
   <ul>
     <li>Файлы не покидают ваш компьютер — конвертация идёт прямо в браузере</li>
     <li>Сохраняются шрифты, картинки, линии, таблицы и цвета</li>
-    <li>Первая загрузка — 20–40 секунд, дальше быстрее</li>
+    <li>Первая загрузка — 15–30 секунд, дальше быстрее</li>
   </ul>
   <p id="version" style="margin:20px 0 0;font-size:12px;color:var(--muted);opacity:.7"></p>
 </main>
@@ -91,12 +91,15 @@
   const $ = (id) => document.getElementById(id);
   const drop = $("drop"), input = $("file"), bar = $("bar"), status = $("status");
   // Номер версии: меняется при каждом обновлении сайта, чтобы браузер не брал старые файлы из памяти
-  const VERSION = "2";
+  const VERSION = "3";
   document.getElementById("version").textContent = "Версия " + VERSION;
   const worker = new Worker("worker.js?v=" + VERSION);
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const getMode = () => document.querySelector('input[name="mode"]:checked').value;
-  try { const saved = localStorage.getItem("pdf2word-mode"); if (saved) modeInputs.forEach((i) => (i.checked = i.value === saved)); } catch {}
+  try {
+    const saved = localStorage.getItem("pdf2word-mode");
+    if (saved && [...modeInputs].some((i) => i.value === saved)) modeInputs.forEach((i) => (i.checked = i.value === saved));
+  } catch {}
   modeInputs.forEach((i) => i.addEventListener("change", () => { try { localStorage.setItem("pdf2word-mode", getMode()); } catch {} }));
   let job = 0, pending = null;
 
