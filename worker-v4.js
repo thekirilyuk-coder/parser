@@ -13,7 +13,8 @@ const WHEELS = [
 const PY_FILES = ["structured.py", "exact.py", "ooxml_order.py"];
 const FONT_FILES = ["fonts/Inter-Regular.otf", "fonts/Inter-Medium.otf", "fonts/Inter-Bold.otf"];
 
-const say = (type, data = {}) => self.postMessage({ type, ...data });
+const WORKER_VERSION = "4";   // должен совпадать с VERSION в index.html
+const say = (type, data = {}) => self.postMessage({ type, workerVersion: WORKER_VERSION, ...data });
 
 let ready = null;
 
@@ -81,7 +82,7 @@ self.onmessage = async (e) => {
 };
 
 // Начинаем загрузку сразу, чтобы к моменту выбора файла всё было готово
-self.postMessage({ type: "progress", text: "Подготовка…", pct: 0 });
+say("progress", { text: "Подготовка…", pct: 0 });
 ready = init().catch((err) => {
   ready = null;
   say("fatal", { text: "Не удалось загрузить конвертер. Проверьте интернет и обновите страницу. (" + err + ")" });

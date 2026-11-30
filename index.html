@@ -91,9 +91,11 @@
   const $ = (id) => document.getElementById(id);
   const drop = $("drop"), input = $("file"), bar = $("bar"), status = $("status");
   // Номер версии: меняется при каждом обновлении сайта, чтобы браузер не брал старые файлы из памяти
-  const VERSION = "3";
+  const VERSION = "4";
   document.getElementById("version").textContent = "Версия " + VERSION;
-  const worker = new Worker("worker.js?v=" + VERSION);
+  // у каждой версии свой файл помощника — так браузер и GitHub не подсунут старый из кэша
+  const worker = new Worker("worker-v" + VERSION + ".js?v=" + VERSION);
+  let versionOk = null;
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const getMode = () => document.querySelector('input[name="mode"]:checked').value;
   try {
@@ -110,6 +112,14 @@
   }
 
   worker.onmessage = ({ data }) => {
+    if (versionOk === null) versionOk = data.workerVersion === VERSION;
+    if (!versionOk) {
+      setBar(0);
+      setStatus("Сайт только что обновился. Обновите страницу (Cmd/Ctrl + Shift + R), чтобы загрузить новую версию.", "err");
+      drop.classList.add("busy");
+      worker.terminate();
+      return;
+    }
     if (data.type === "progress") {
       setBar(data.pct);
       if (!pending || data.id) setStatus(data.text);
