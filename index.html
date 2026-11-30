@@ -99,10 +99,10 @@
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const getMode = () => document.querySelector('input[name="mode"]:checked').value;
   try {
-    const saved = localStorage.getItem("pdf2word-mode");
+    const saved = localStorage.getItem("pdf2word-mode-v4");
     if (saved && [...modeInputs].some((i) => i.value === saved)) modeInputs.forEach((i) => (i.checked = i.value === saved));
   } catch {}
-  modeInputs.forEach((i) => i.addEventListener("change", () => { try { localStorage.setItem("pdf2word-mode", getMode()); } catch {} }));
+  modeInputs.forEach((i) => i.addEventListener("change", () => { try { localStorage.setItem("pdf2word-mode-v4", getMode()); } catch {} }));
   let job = 0, pending = null;
 
   function setStatus(text, cls = "") { status.textContent = text; status.className = cls; }
@@ -128,7 +128,8 @@
       const blob = new Blob([data.bytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = pending.name.replace(/\.pdf$/i, "") + ".docx";
+      // по названию файла сразу видно, каким режимом он сделан
+      a.download = pending.name.replace(/\.pdf$/i, "") + (pending.mode === "exact" ? " (точная копия)" : "") + ".docx";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       setBar(100); setStatus(`Готово! «${a.download}» скачан.`, "ok");
@@ -147,10 +148,10 @@
   async function start(file, password) {
     if (!file) return;
     if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") { setStatus("Это не PDF-файл.", "err"); return; }
-    pending = { id: ++job, name: file.name, file };
+    pending = { id: ++job, name: file.name, file, mode: getMode() };
     drop.classList.add("busy");
     const bytes = await file.arrayBuffer();
-    worker.postMessage({ id: pending.id, name: file.name, bytes, password, mode: getMode() }, [bytes]);
+    worker.postMessage({ id: pending.id, name: file.name, bytes, password, mode: pending.mode }, [bytes]);
   }
 
   drop.onclick = () => input.click();
