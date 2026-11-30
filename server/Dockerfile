@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py fixes.py ./
+COPY app.py fixes.py exact.py ./
 
 # Запуск не от администратора
 RUN useradd --create-home --uid 10001 appuser

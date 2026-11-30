@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pdf2docx import Converter
 
 import fixes
+from exact import convert_exact
 
 fixes.apply()  # исправление пробелов на переносах строк
 
@@ -98,6 +99,8 @@ async def convert(
     start: int = Query(0, ge=0, description="С какой страницы начать (с нуля)"),
     end: int | None = Query(None, ge=1, description="До какой страницы (не включая)"),
     password: str | None = Query(None, description="Пароль, если PDF защищён"),
+    mode: str = Query("exact", pattern="^(exact|flow)$",
+                      description="exact — как в оригинале (по координатам), flow — для редактирования (абзацы и таблицы)"),
     x_api_key: str | None = Header(None),
 ):
     _check_key(x_api_key)
@@ -128,22 +131,30 @@ async def convert(
     log.info("[%s] конвертация %s (%.1f КБ)", job, file.filename, size / 1024)
 
     try:
-        cv = Converter(str(pdf_path), password=password)
-        try:
-            kwargs = {"start": start, "end": end}
-            if CONVERT_WORKERS > 1:
-                kwargs.update(multi_processing=True, cpu_count=CONVERT_WORKERS)
-            cv.convert(str(docx_path), **kwargs)
-        finally:
-            cv.close()
+        if mode == "exact":
+            convert_exact(str(pdf_path), str(docx_path), password=password, start=start, end=end)
+        else:
+            _convert_flow(str(pdf_path), str(docx_path), password, start, end)
     except Exception as e:  # битый PDF, неверный пароль и т.п.
         log.exception("[%s] ошибка", job)
         raise HTTPException(status_code=422, detail=f"Не удалось сконвертировать PDF: {e}")
 
     out_name = Path(file.filename or "document.pdf").stem + ".docx"
-    log.info("[%s] готово", job)
+    log.info("[%s] готово (%s)", job, mode)
     return FileResponse(
         docx_path,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         filename=out_name,
     )
+
+
+def _convert_flow(pdf_path, docx_path, password, start, end):
+    """Режим «для редактирования»: pdf2docx собирает абзацы и таблицы."""
+    cv = Converter(pdf_path, password=password)
+    try:
+        kwargs = {"start": start, "end": end}
+        if CONVERT_WORKERS > 1:
+            kwargs.update(multi_processing=True, cpu_count=CONVERT_WORKERS)
+        cv.convert(docx_path, **kwargs)
+    finally:
+        cv.close()

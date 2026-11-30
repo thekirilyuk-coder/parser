@@ -18,6 +18,14 @@
           box-shadow:0 10px 40px rgba(0,0,0,.08); }
   h1 { margin:0 0 6px; font-size:28px; letter-spacing:-.02em; }
   .lead { color:var(--muted); margin:0 0 28px; }
+  .modes { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:0 0 16px; }
+  .mode { position:relative; border:1.5px solid var(--line); border-radius:14px; padding:12px 14px; cursor:pointer; transition:border-color .2s, background .2s; }
+  .mode input { position:absolute; opacity:0; pointer-events:none; }
+  .mode b { display:block; font-size:15px; margin-bottom:2px; }
+  .mode span { display:block; font-size:12.5px; color:var(--muted); line-height:1.35; }
+  .mode:has(input:checked) { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 6%, transparent); }
+  .mode:has(input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+  @media (max-width:440px) { .modes { grid-template-columns:1fr; } }
   #drop { border:2px dashed var(--line); border-radius:16px; padding:44px 20px; text-align:center;
           cursor:pointer; transition:border-color .2s, background .2s; outline:none; }
   #drop:hover, #drop:focus-visible { border-color:var(--accent); }
@@ -44,6 +52,19 @@
   <h1>PDF → Word</h1>
   <p class="lead">Перевод PDF в редактируемый документ Word с сохранением вёрстки.</p>
 
+  <div class="modes" role="radiogroup" aria-label="Режим конвертации">
+    <label class="mode">
+      <input type="radio" name="mode" value="exact" checked>
+      <b>Как в оригинале</b>
+      <span>Каждая строка на своём месте. Для договоров, бланков, выписок</span>
+    </label>
+    <label class="mode">
+      <input type="radio" name="mode" value="flow">
+      <b>Для редактирования</b>
+      <span>Текст собирается в абзацы и таблицы. Вёрстка может сдвинуться</span>
+    </label>
+  </div>
+
   <div id="drop" tabindex="0" role="button" aria-label="Выбрать PDF-файл">
     <b>Перетащите PDF сюда</b>
     <span>или нажмите, чтобы выбрать файл</span>
@@ -60,7 +81,7 @@
 
   <ul>
     <li>Файлы не покидают ваш компьютер — конвертация идёт прямо в браузере</li>
-    <li>Сохраняются таблицы, картинки, колонки, шрифты и цвета</li>
+    <li>Сохраняются шрифты, картинки, линии, таблицы и цвета</li>
     <li>Первая загрузка — 20–40 секунд, дальше быстрее</li>
   </ul>
 </main>
@@ -69,6 +90,10 @@
   const $ = (id) => document.getElementById(id);
   const drop = $("drop"), input = $("file"), bar = $("bar"), status = $("status");
   const worker = new Worker("worker.js");
+  const modeInputs = document.querySelectorAll('input[name="mode"]');
+  const getMode = () => document.querySelector('input[name="mode"]:checked').value;
+  try { const saved = localStorage.getItem("pdf2word-mode"); if (saved) modeInputs.forEach((i) => (i.checked = i.value === saved)); } catch {}
+  modeInputs.forEach((i) => i.addEventListener("change", () => { try { localStorage.setItem("pdf2word-mode", getMode()); } catch {} }));
   let job = 0, pending = null;
 
   function setStatus(text, cls = "") { status.textContent = text; status.className = cls; }
@@ -108,7 +133,7 @@
     pending = { id: ++job, name: file.name, file };
     drop.classList.add("busy");
     const bytes = await file.arrayBuffer();
-    worker.postMessage({ id: pending.id, name: file.name, bytes, password }, [bytes]);
+    worker.postMessage({ id: pending.id, name: file.name, bytes, password, mode: getMode() }, [bytes]);
   }
 
   drop.onclick = () => input.click();

@@ -25,17 +25,22 @@ async function init() {
   say("progress", { text: "Загружаю конвертер…", pct: 70 });
   await py.loadPackage(WHEELS);
 
-  const fixes = await (await fetch(new URL("fixes.py", BASE))).text();
-  py.FS.writeFile("/home/pyodide/fixes.py", fixes);
+  for (const f of ["fixes.py", "exact.py"]) {
+    const code = await (await fetch(new URL(f, BASE))).text();
+    py.FS.writeFile("/home/pyodide/" + f, code);
+  }
 
   await py.runPythonAsync(`
 import sys, logging
 sys.path.insert(0, "/home/pyodide")
 import fixes; fixes.apply()
 from pdf2docx import Converter
+from exact import convert_exact
 logging.getLogger().setLevel(logging.ERROR)
 
-def convert(src, dst, password=None):
+def convert(src, dst, password=None, mode="exact"):
+    if mode == "exact":
+        return convert_exact(src, dst, password=password)
     cv = Converter(src, password=password)
     try:
         cv.convert(dst)
@@ -47,7 +52,7 @@ def convert(src, dst, password=None):
 }
 
 self.onmessage = async (e) => {
-  const { id, name, bytes, password } = e.data;
+  const { id, name, bytes, password, mode } = e.data;
   try {
     if (!ready) ready = init();
     const py = await ready;
@@ -55,7 +60,7 @@ self.onmessage = async (e) => {
     say("progress", { id, text: `Конвертирую «${name}»…`, pct: null });
     py.FS.writeFile("/tmp/in.pdf", new Uint8Array(bytes));
     const convert = py.globals.get("convert");
-    convert("/tmp/in.pdf", "/tmp/out.docx", password || null);
+    convert("/tmp/in.pdf", "/tmp/out.docx", password || null, mode || "exact");
     convert.destroy();
 
     const out = py.FS.readFile("/tmp/out.docx");
