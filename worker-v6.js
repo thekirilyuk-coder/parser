@@ -13,7 +13,7 @@ const WHEELS = [
 const PY_FILES = ["structured.py", "exact.py", "ooxml_order.py"];
 const FONT_FILES = ["fonts/Inter-Regular.otf", "fonts/Inter-Medium.otf", "fonts/Inter-Bold.otf"];
 
-const WORKER_VERSION = "5";   // должен совпадать с VERSION в index.html
+const WORKER_VERSION = "6";   // должен совпадать с VERSION в index.html
 const say = (type, data = {}) => self.postMessage({ type, workerVersion: WORKER_VERSION, ...data });
 
 let ready = null;
@@ -42,12 +42,9 @@ async function init() {
 import sys, logging
 sys.path.insert(0, "/home/pyodide")
 from structured import convert_structured
-from exact import convert_exact
 logging.getLogger().setLevel(logging.ERROR)
 
-def convert(src, dst, password=None, mode="word"):
-    if mode == "exact":
-        return convert_exact(src, dst, password=password)
+def convert(src, dst, password=None):
     return convert_structured(src, dst, password=password)
 `);
   say("progress", { text: "Готово к работе", pct: 100 });
@@ -55,7 +52,7 @@ def convert(src, dst, password=None, mode="word"):
 }
 
 self.onmessage = async (e) => {
-  const { id, name, bytes, password, mode } = e.data;
+  const { id, name, bytes, password } = e.data;
   try {
     if (!ready) ready = init();
     const py = await ready;
@@ -63,7 +60,7 @@ self.onmessage = async (e) => {
     say("progress", { id, text: `Конвертирую «${name}»…`, pct: null });
     py.FS.writeFile("/tmp/in.pdf", new Uint8Array(bytes));
     const convert = py.globals.get("convert");
-    convert("/tmp/in.pdf", "/tmp/out.docx", password || null, mode || "word");
+    convert("/tmp/in.pdf", "/tmp/out.docx", password || null);
     convert.destroy();
 
     const out = py.FS.readFile("/tmp/out.docx");
@@ -75,7 +72,7 @@ self.onmessage = async (e) => {
     let msg = String(err && err.message ? err.message : err);
     if (/password|encrypted/i.test(msg)) msg = "PDF защищён паролем — введите пароль и попробуйте снова.";
     else if (/FileDataError|cannot open|broken|format error/i.test(msg)) msg = "Файл повреждён или это не PDF.";
-    else if (/не найден текст/i.test(msg)) msg = "В этом PDF нет текста — похоже, это скан. Попробуйте режим «Точная копия».";
+    else if (/не найден текст/i.test(msg)) msg = "В этом PDF нет текста — похоже, это скан.";
     else msg = "Не удалось сконвертировать: " + msg.split("\n").filter(Boolean).slice(-1)[0];
     say("error", { id, text: msg });
   }

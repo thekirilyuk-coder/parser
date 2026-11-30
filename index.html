@@ -18,14 +18,6 @@
           box-shadow:0 10px 40px rgba(0,0,0,.08); }
   h1 { margin:0 0 6px; font-size:28px; letter-spacing:-.02em; }
   .lead { color:var(--muted); margin:0 0 28px; }
-  .modes { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:0 0 16px; }
-  .mode { position:relative; border:1.5px solid var(--line); border-radius:14px; padding:12px 14px; cursor:pointer; transition:border-color .2s, background .2s; }
-  .mode input { position:absolute; opacity:0; pointer-events:none; }
-  .mode b { display:block; font-size:15px; margin-bottom:2px; }
-  .mode span { display:block; font-size:12.5px; color:var(--muted); line-height:1.35; }
-  .mode:has(input:checked) { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 6%, transparent); }
-  .mode:has(input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
-  @media (max-width:440px) { .modes { grid-template-columns:1fr; } }
   #drop { border:2px dashed var(--line); border-radius:16px; padding:44px 20px; text-align:center;
           cursor:pointer; transition:border-color .2s, background .2s; outline:none; }
   #drop:hover, #drop:focus-visible { border-color:var(--accent); }
@@ -51,19 +43,6 @@
 <main class="card">
   <h1>PDF → Word</h1>
   <p class="lead">Перевод PDF в редактируемый документ Word с сохранением вёрстки.</p>
-
-  <div class="modes" role="radiogroup" aria-label="Режим конвертации">
-    <label class="mode">
-      <input type="radio" name="mode" value="word" checked>
-      <b>Документ Word</b>
-      <span>Обычные абзацы и таблицы, которые удобно править. Выглядит как PDF</span>
-    </label>
-    <label class="mode">
-      <input type="radio" name="mode" value="exact">
-      <b>Точная копия</b>
-      <span>Каждая строка закреплена на своём месте. Править можно только построчно</span>
-    </label>
-  </div>
 
   <div id="drop" tabindex="0" role="button" aria-label="Выбрать PDF-файл">
     <b>Перетащите PDF сюда</b>
@@ -91,20 +70,12 @@
   const $ = (id) => document.getElementById(id);
   const drop = $("drop"), input = $("file"), bar = $("bar"), status = $("status");
   // Номер версии: меняется при каждом обновлении сайта, чтобы браузер не брал старые файлы из памяти
-  const VERSION = "5";
+  const VERSION = "6";
   document.getElementById("version").textContent = "Версия " + VERSION;
   // у каждой версии свой файл помощника — так браузер и GitHub не подсунут старый из кэша
   const worker = new Worker("worker-v" + VERSION + ".js?v=" + VERSION);
   let versionOk = null;
-  const modeInputs = document.querySelectorAll('input[name="mode"]');
-  const getMode = () => document.querySelector('input[name="mode"]:checked').value;
-  try {
-    const saved = localStorage.getItem("pdf2word-mode-v4");
-    if (saved && [...modeInputs].some((i) => i.value === saved)) modeInputs.forEach((i) => (i.checked = i.value === saved));
-  } catch {}
-  modeInputs.forEach((i) => i.addEventListener("change", () => { try { localStorage.setItem("pdf2word-mode-v4", getMode()); } catch {} }));
   let job = 0, pending = null;
-
   function setStatus(text, cls = "") { status.textContent = text; status.className = cls; }
   function setBar(pct) {
     bar.classList.toggle("indeterminate", pct === null);
@@ -128,8 +99,7 @@
       const blob = new Blob([data.bytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      // по названию файла сразу видно, каким режимом он сделан
-      a.download = pending.name.replace(/\.pdf$/i, "") + (pending.mode === "exact" ? " (точная копия)" : "") + ".docx";
+      a.download = pending.name.replace(/\.pdf$/i, "") + ".docx";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       setBar(100); setStatus(`Готово! «${a.download}» скачан.`, "ok");
@@ -148,10 +118,10 @@
   async function start(file, password) {
     if (!file) return;
     if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") { setStatus("Это не PDF-файл.", "err"); return; }
-    pending = { id: ++job, name: file.name, file, mode: getMode() };
+    pending = { id: ++job, name: file.name, file };
     drop.classList.add("busy");
     const bytes = await file.arrayBuffer();
-    worker.postMessage({ id: pending.id, name: file.name, bytes, password, mode: pending.mode }, [bytes]);
+    worker.postMessage({ id: pending.id, name: file.name, bytes, password }, [bytes]);
   }
 
   drop.onclick = () => input.click();
