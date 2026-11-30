@@ -1,0 +1,45 @@
+# Изолированный запуск PDF → Word на своём компьютере.
+#
+# Что здесь сделано для изоляции:
+#  - сервис доступен ТОЛЬКО с этого компьютера (127.0.0.1), из локальной сети/интернета — нет;
+#  - у контейнера нет выхода в интернет (сеть "internal" + прокси-сосед только для порта);
+#  - программа работает не от администратора и без лишних системных прав;
+#  - файловая система контейнера только для чтения, PDF и DOCX живут во временной памяти
+#    и стираются сразу после конвертации.
+
+services:
+  # Сам конвертер. Сидит в закрытой сети без интернета.
+  pdf2word:
+    build: .
+    networks: [isolated]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    environment:
+      MAX_FILE_MB: "50"
+      CONVERT_WORKERS: "1"
+    restart: unless-stopped
+
+  # «Дверь» к конвертеру. Пропускает запросы только с вашего компьютера.
+  # Нужна потому, что контейнер в закрытой сети нельзя открыть напрямую.
+  gateway:
+    image: nginx:alpine
+    depends_on: [pdf2word]
+    networks: [isolated, default]
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    restart: unless-stopped
+
+networks:
+  isolated:
+    internal: true   # без выхода в интернет

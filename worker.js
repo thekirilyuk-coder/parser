@@ -1,0 +1,80 @@
+// Фоновый поток: здесь в браузере запускается Python (Pyodide) и библиотека pdf2docx.
+// Ни один файл не уходит на сервер — всё считается на компьютере пользователя.
+
+const PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v0.29.5/full/";
+importScripts(PYODIDE_URL + "pyodide.js");
+
+const BASE = new URL("./", self.location.href).href;
+const WHEELS = [
+  "wheels/pymupdf-1.28.2-cp313-abi3-pyemscripten_2025_0_wasm32.whl",
+  "wheels/python_docx-1.2.0-py3-none-any.whl",
+  "wheels/pdf2docx-0.5.13-py3-none-any.whl",
+].map((w) => new URL(w, BASE).href);
+
+const say = (type, data = {}) => self.postMessage({ type, ...data });
+
+let ready = null;
+
+async function init() {
+  say("progress", { text: "Загружаю Python…", pct: 5 });
+  const py = await loadPyodide({ indexURL: PYODIDE_URL });
+
+  say("progress", { text: "Загружаю библиотеки…", pct: 30 });
+  await py.loadPackage(["numpy", "opencv-python", "lxml", "fonttools", "typing-extensions"]);
+
+  say("progress", { text: "Загружаю конвертер…", pct: 70 });
+  await py.loadPackage(WHEELS);
+
+  const fixes = await (await fetch(new URL("fixes.py", BASE))).text();
+  py.FS.writeFile("/home/pyodide/fixes.py", fixes);
+
+  await py.runPythonAsync(`
+import sys, logging
+sys.path.insert(0, "/home/pyodide")
+import fixes; fixes.apply()
+from pdf2docx import Converter
+logging.getLogger().setLevel(logging.ERROR)
+
+def convert(src, dst, password=None):
+    cv = Converter(src, password=password)
+    try:
+        cv.convert(dst)
+    finally:
+        cv.close()
+`);
+  say("progress", { text: "Готово к работе", pct: 100 });
+  return py;
+}
+
+self.onmessage = async (e) => {
+  const { id, name, bytes, password } = e.data;
+  try {
+    if (!ready) ready = init();
+    const py = await ready;
+
+    say("progress", { id, text: `Конвертирую «${name}»…`, pct: null });
+    py.FS.writeFile("/tmp/in.pdf", new Uint8Array(bytes));
+    const convert = py.globals.get("convert");
+    convert("/tmp/in.pdf", "/tmp/out.docx", password || null);
+    convert.destroy();
+
+    const out = py.FS.readFile("/tmp/out.docx");
+    py.FS.unlink("/tmp/in.pdf");
+    py.FS.unlink("/tmp/out.docx");
+    self.postMessage({ type: "done", id, bytes: out.buffer }, [out.buffer]);
+  } catch (err) {
+    if (String(err).includes("loadPyodide") || !ready) ready = null;
+    let msg = String(err && err.message ? err.message : err);
+    if (/password|encrypted/i.test(msg)) msg = "PDF защищён паролем — введите пароль и попробуйте снова.";
+    else if (/FileDataError|cannot open|broken|format error/i.test(msg)) msg = "Файл повреждён или это не PDF.";
+    else msg = "Не удалось сконвертировать: " + msg.split("\n").filter(Boolean).slice(-1)[0];
+    say("error", { id, text: msg });
+  }
+};
+
+// Начинаем загрузку сразу, чтобы к моменту выбора файла всё было готово
+self.postMessage({ type: "progress", text: "Подготовка…", pct: 0 });
+ready = init().catch((err) => {
+  ready = null;
+  say("fatal", { text: "Не удалось загрузить конвертер. Проверьте интернет и обновите страницу. (" + err + ")" });
+});
