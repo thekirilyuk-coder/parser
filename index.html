@@ -91,7 +91,7 @@
   const $ = (id) => document.getElementById(id);
   const drop = $("drop"), input = $("file"), bar = $("bar"), status = $("status");
   // Номер версии: меняется при каждом обновлении сайта, чтобы браузер не брал старые файлы из памяти
-  const VERSION = "4";
+  const VERSION = "5";
   document.getElementById("version").textContent = "Версия " + VERSION;
   // у каждой версии свой файл помощника — так браузер и GitHub не подсунут старый из кэша
   const worker = new Worker("worker-v" + VERSION + ".js?v=" + VERSION);

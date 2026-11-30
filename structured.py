@@ -776,7 +776,10 @@ def _write_table(container, t: Table, fonts, base, geo, line_pitch_for):
     for ri, rd in enumerate(t.rows):
         tr = table.rows[ri]
         tr.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
-        tr.height = Pt(max(1, rd["bottom"] - rd["top"]))
+        # Р7-Офис/OnlyOffice добавляет к высоте строки толщину линии над ней — вычитаем её заранее
+        above = list(rd["top_border"].values()) + (list(t.rows[ri - 1]["bottom_border"].values()) if ri else [])
+        top_bw = max((r.width for r in above), default=0) if R7_COMPAT else 0
+        tr.height = Pt(max(1, rd["bottom"] - rd["top"] - top_bw))
         trPr = tr._tr.get_or_add_trPr()
         cant = OxmlElement("w:cantSplit")
         trPr.append(cant)
@@ -808,13 +811,17 @@ def _write_table(container, t: Table, fonts, base, geo, line_pitch_for):
             ybot = max((c.y1 for c in chunks), default=rd["bottom"])
             space_top = ytop - rd["top"]
             space_bot = rd["bottom"] - ybot
+            # Отступ текста от краёв ячейки по вертикали задаём интервалом абзаца, а не полями ячейки:
+            # Р7-Офис/OnlyOffice прибавляет поля ячейки к высоте строки, а Word и LibreOffice — нет.
+            # Интервал абзаца все программы считают одинаково.
             va = OxmlElement("w:vAlign")
+            cell_sb = cell_sa = 0.0
+            _cell_margins(tc, left=pad_l, right=0, top=0, bottom=0)
             if chunks and t.ruled and space_bot <= space_top + 1:
-                # текст прижат к линии снизу (как в большинстве таблиц из учётных систем)
-                _cell_margins(tc, left=pad_l, right=0, top=0, bottom=min(10, max(0, space_bot - 1.5)))
+                cell_sa = min(10, max(0, space_bot - 1.5))       # текст прижат к линии снизу
                 va.set(qn("w:val"), "bottom")
             else:
-                _cell_margins(tc, left=pad_l, right=0, top=min(24, max(0, space_top - 0.5)) if chunks else 0, bottom=0)
+                cell_sb = min(24, max(0, space_top - 0.5)) if chunks else 0
                 va.set(qn("w:val"), "top")
             tcPr.append(va)
 
@@ -827,6 +834,8 @@ def _write_table(container, t: Table, fonts, base, geo, line_pitch_for):
             pf.space_after = Pt(0)
             pf.widow_control = False
             if chunks:
+                pf.space_before = Pt(round(cell_sb, 1))
+                pf.space_after = Pt(round(cell_sa, 1))
                 rows = _rows_of(chunks)
                 pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
                 pf.line_spacing = Pt(round(line_pitch_for(rows), 1))
@@ -906,6 +915,7 @@ def _join_page_numbers(chs):
     return out
 
 
+R7_COMPAT = True   # подстройка под Р7-Офис / OnlyOffice (главный редактор пользователя)
 K_BASE = 0.8   # где внутри строки с точным интервалом Word ставит базовую линию (доля высоты строки)
 
 
