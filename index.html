@@ -84,12 +84,16 @@
     <li>Сохраняются шрифты, картинки, линии, таблицы и цвета</li>
     <li>Первая загрузка — 20–40 секунд, дальше быстрее</li>
   </ul>
+  <p id="version" style="margin:20px 0 0;font-size:12px;color:var(--muted);opacity:.7"></p>
 </main>
 
 <script>
   const $ = (id) => document.getElementById(id);
   const drop = $("drop"), input = $("file"), bar = $("bar"), status = $("status");
-  const worker = new Worker("worker.js");
+  // Номер версии: меняется при каждом обновлении сайта, чтобы браузер не брал старые файлы из памяти
+  const VERSION = "2";
+  document.getElementById("version").textContent = "Версия " + VERSION;
+  const worker = new Worker("worker.js?v=" + VERSION);
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const getMode = () => document.querySelector('input[name="mode"]:checked').value;
   try { const saved = localStorage.getItem("pdf2word-mode"); if (saved) modeInputs.forEach((i) => (i.checked = i.value === saved)); } catch {}

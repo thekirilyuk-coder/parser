@@ -5,6 +5,7 @@ const PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v0.29.5/full/";
 importScripts(PYODIDE_URL + "pyodide.js");
 
 const BASE = new URL("./", self.location.href).href;
+const VERSION = new URL(self.location.href).searchParams.get("v") || Date.now();
 const WHEELS = [
   "wheels/pymupdf-1.28.2-cp313-abi3-pyemscripten_2025_0_wasm32.whl",
   "wheels/python_docx-1.2.0-py3-none-any.whl",
@@ -26,7 +27,7 @@ async function init() {
   await py.loadPackage(WHEELS);
 
   for (const f of ["fixes.py", "exact.py"]) {
-    const code = await (await fetch(new URL(f, BASE))).text();
+    const code = await (await fetch(new URL(f + "?v=" + VERSION, BASE), { cache: "no-cache" })).text();
     py.FS.writeFile("/home/pyodide/" + f, code);
   }
 
