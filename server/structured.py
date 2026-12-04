@@ -888,7 +888,15 @@ def _write_para(container, e: Para, fonts, base, geo, space_before, line_pitch):
     align = WD_ALIGN_PARAGRAPH.LEFT
     cw = right - left
     center = (x0 + max(xs1)) / 2
-    if len(lines) >= 2 and all(x >= width_used - 3 for x in xs1[:-1]) and width_used > left + cw * 0.6:
+    # общая правая граница основного текста страницы: абзацы, которые до неё доходят,
+    # выравниваются по ширине ровно по ней — правый край текста получается ровным у всех абзацев
+    wr = getattr(e, "wrap_right", None)
+    reaches = wr is not None and (len(first) == 1 or mark) and x0 < left + cw * 0.3 and max(xs1[:-1] if len(lines) >= 2 else xs1) >= wr - 8
+    if reaches:
+        width_used = min(wr, right)
+    if len(lines) >= 2 and reaches and x0 < left + cw * 0.3:
+        align = WD_ALIGN_PARAGRAPH.JUSTIFY
+    elif len(lines) >= 2 and all(x >= width_used - 3 for x in xs1[:-1]) and width_used > left + cw * 0.6:
         align = WD_ALIGN_PARAGRAPH.JUSTIFY
     elif len(first) == 1 and len(lines) == 1 and abs(center - (left + right) / 2) < 4 and x0 > left + 25:
         align = WD_ALIGN_PARAGRAPH.CENTER
@@ -901,8 +909,12 @@ def _write_para(container, e: Para, fonts, base, geo, space_before, line_pitch):
         fi = x0 - text_x
         if abs(fi) > 1:
             pf.first_line_indent = Pt(round(fi, 1))
-    if align == WD_ALIGN_PARAGRAPH.JUSTIFY and width_used < right - 4:
+    if (align == WD_ALIGN_PARAGRAPH.JUSTIFY or (reaches and align == WD_ALIGN_PARAGRAPH.LEFT)) and width_used < right - 1:
         pf.right_indent = Pt(round(right - width_used, 1))
+    elif (wr is not None and align == WD_ALIGN_PARAGRAPH.LEFT and x0 < left + cw * 0.3
+          and max(xs1) <= wr + 1 and wr < right - 1):
+        # короткий абзац основного текста тоже не должен заходить за общую правую границу
+        pf.right_indent = Pt(round(right - wr, 1))
 
     pf.space_before = Pt(max(0, round(space_before, 1)))
     pf.space_after = Pt(0)
@@ -1328,6 +1340,17 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
                 return statistics.median(ds)
         return max(c.size for c in rows[0]) * pitch_ratio
 
+    # общая правая граница основного текста для страниц одного размера:
+    # место, где заканчивается больше всего длинных строк (строки, выровненные по ширине)
+    for key, g in geos.items():
+        cw = g["right"] - g["left"]
+        ends = Counter(round(c.x1) for p in pages if _size_key(p) == key for c in p["chunks"]
+                       if c.x1 - c.x0 > cw * 0.6)
+        if ends:
+            x, n = ends.most_common(1)[0]
+            if n >= 8:
+                g["body_right"] = x + 1
+
     # --- элементы по страницам
     used_rules: set = set()
     all_elems = []
@@ -1340,6 +1363,8 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
         ends = Counter(round(c.x1) for c in p["chunks"])
         common = [x for x, n in ends.items() if n >= 3]
         p_right = (max(common) if common else max((c.x1 for c in p["chunks"]), default=g["right"])) + 1
+        if g.get("body_right"):
+            p_right = g["body_right"]
         if p_right < g["right"] and p_right > g["left"] + 0.85 * (g["right"] - g["left"]):
             m_right = p_right
         else:
@@ -1390,6 +1415,9 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
                 prev._last_page = e.page      # абзац закончился уже на следующей странице
                 continue
             flat.append(e)
+    for e in flat:
+        if e.kind == "para":
+            e.wrap_right = text_right.get(e.page)
 
     # --- документ
     doc = Document()
@@ -1427,6 +1455,8 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     # --- основной текст
     page_bottom_limit = footer_top if footer_items else H - 30
     page_last_bottom = {}
+    page_first_top = {p["pno"]: min((e.y0 for e in els), default=geo_of(p["pno"])["top"]) - 1
+                      for p, els in zip(pages, all_elems)}
     for p, els in zip(pages, all_elems):
         page_last_bottom[p["pno"]] = max((e.y1 for e in els), default=geo_of(p["pno"])["top"])
 
@@ -1461,7 +1491,11 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
                 empty = limit - page_last_bottom.get(cur_page, g["top"])
                 starts_annex = e.kind == "para" and e.lines[0][0].text.lower().startswith("приложение")
                 forced = empty > max(bsize * pitch_ratio * 4, g["H"] * 0.15) or (starts_annex and empty > bsize * pitch_ratio * 2)
-            writer.ref = ("edge", g["top"], 0)
+            if forced or sec_key(e.page) != sec_key(cur_page):
+                writer.ref = ("edge", g["top"], 0)      # с новой страницы Word: отступ от верхнего поля
+            else:
+                # текст просто продолжается: верх этой страницы PDF — не отступ, а начало текста страницы
+                writer.ref = ("edge", page_first_top.get(e.page, g["top"]), 0)
         writer.write(e, page_break=forced)
         cur_page = getattr(e, "_last_page", e.page)
     writer.finish()
