@@ -780,7 +780,7 @@ def _merge_paragraph_lines(elements, body_size, left, right):
             x_ok = True
         word = first.text.split(" ")[0]
         wrapped = prev_last.x1 + first.size * (0.3 + 0.5 * len(word)) >= right - 2
-        if size_ok and gap_ok and x_ok and wrapped and not _is_mark(first):
+        if size_ok and gap_ok and x_ok and wrapped and not _is_mark(first) and not NEW_PAGE_HEAD.match(first.text):
             p.lines.append(line)
         else:
             out.append(e)
@@ -1244,6 +1244,18 @@ def _anchor_picture(run, png: bytes, x, y, w, h, uid: int):
     inline.getparent().replace(inline, anchor)
 
 
+NEW_PAGE_HEAD = re.compile(r"^(\d{1,2}\.?\s*)?(реквизиты\s+(и\s+подписи\s+)?сторон|приложение\s*(№|n|\d))", re.I)
+
+
+def _starts_new_page(e) -> bool:
+    """Заголовок, который в договоре всегда начинается с новой страницы: «7. Реквизиты сторон», «Приложение № 1»."""
+    if e.kind != "para":
+        return False
+    first = e.lines[0]
+    text = " ".join(c.text for c in first).strip()
+    return bool(NEW_PAGE_HEAD.match(text))
+
+
 def _size_key(p):
     return (round(p["rect"].width), round(p["rect"].height))
 
@@ -1411,6 +1423,7 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
             # абзац, продолжающийся на следующей странице
             if (k == 0 and e.kind == "para" and prev is not None and prev.kind == "para" and prev.page != e.page
                     and same_sec and len(e.lines[0]) == 1 and not _is_mark(e.lines[0][0])
+                    and not _starts_new_page(e)
                     and abs(e.lines[0][0].x0 - prev.lines[-1][0].x0) < 3
                     and prev.lines[-1][-1].x1 >= text_right.get(prev.page, geo_of(prev.page)["right"]) - 6
                     and abs(e.lines[0][0].size - prev.lines[-1][0].size) < 0.6):
@@ -1470,7 +1483,10 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     cur_page = pages[0]["pno"]
     for e in flat:
         forced = False
-        if e.page != cur_page:
+        if e.page == cur_page and writer.last is not None and _starts_new_page(e):
+            forced = True
+            writer.ref = ("edge", geo_of(e.page)["top"], 0)
+        elif e.page != cur_page:
             g = geo_of(e.page)
             if sec_key(e.page) != sec_key(cur_page):
                 # другой размер страницы или другая подложка → новый раздел Word с новой страницы
@@ -1488,13 +1504,15 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
             else:
                 # новая страница PDF: если предыдущая закончилась заметно раньше низа — разрыв страницы
                 limit = page_bottom_limit if page_bottom_limit < g["H"] else g["H"] - 30
-                # Небольшой пустой остаток внизу страницы — не повод для разрыва: в Word текст бывает чуть длиннее,
+                # Пустой остаток внизу страницы — не повод для разрыва: в Word текст бывает чуть длиннее,
                 # переносится на следующий лист, и после разрыва страница остаётся почти пустой.
-                # Разрываем, только если страница в PDF явно закончилась раньше (пустая хотя бы на 15%)
-                # или новая страница начинается с приложения.
+                # Разрываем, только если страница в PDF почти пустая (больше 40%).
+                # «Реквизиты сторон» и приложения — отдельное правило ниже.
                 empty = limit - page_last_bottom.get(cur_page, g["top"])
-                starts_annex = e.kind == "para" and e.lines[0][0].text.lower().startswith("приложение")
-                forced = empty > max(bsize * pitch_ratio * 4, g["H"] * 0.15) or (starts_annex and empty > bsize * pitch_ratio * 2)
+                forced = empty > max(bsize * pitch_ratio * 4, g["H"] * 0.4)
+            # «Реквизиты сторон» и приложения всегда начинаются с новой страницы
+            if not forced and sec_key(e.page) == sec_key(cur_page) and _starts_new_page(e):
+                forced = True
             if forced or sec_key(e.page) != sec_key(cur_page):
                 writer.ref = ("edge", g["top"], 0)      # с новой страницы Word: отступ от верхнего поля
             else:
