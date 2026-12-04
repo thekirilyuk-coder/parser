@@ -1185,8 +1185,12 @@ class _FlowWriter:
                 if cur > 0:
                     self.last_par.paragraph_format.space_after = Pt(max(0, round(cur + sb, 1)))
             p = _write_para(self.c, e, self.fonts, self.base, self.geo, max(0, sb), L)
-            if not getattr(e, "split_across", False) and 1 < len(e.lines) <= 12:
-                p.paragraph_format.keep_together = True      # в PDF абзац не разорван между страницами
+            if not getattr(e, "split_across", False) and 1 < len(e.lines) <= 3:
+                p.paragraph_format.keep_together = True      # короткий абзац не разрываем между страницами
+            elif len(e.lines) > 3:
+                # длинный абзац может переноситься частями (иначе он целиком уезжает на следующую страницу
+                # и оставляет пустое место), но без одинокой строки внизу или вверху страницы
+                p.paragraph_format.widow_control = True
             if page_break:
                 p.paragraph_format.page_break_before = True
             if e.bottom_rule is not None:
