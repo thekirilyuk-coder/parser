@@ -1442,7 +1442,13 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
             else:
                 # новая страница PDF: если предыдущая закончилась заметно раньше низа — разрыв страницы
                 limit = page_bottom_limit if page_bottom_limit < g["H"] else g["H"] - 30
-                forced = limit - page_last_bottom.get(cur_page, g["top"]) > bsize * pitch_ratio * 4
+                # Небольшой пустой остаток внизу страницы — не повод для разрыва: в Word текст бывает чуть длиннее,
+                # переносится на следующий лист, и после разрыва страница остаётся почти пустой.
+                # Разрываем, только если страница в PDF явно закончилась раньше (пустая хотя бы на 15%)
+                # или новая страница начинается с приложения.
+                empty = limit - page_last_bottom.get(cur_page, g["top"])
+                starts_annex = e.kind == "para" and e.lines[0][0].text.lower().startswith("приложение")
+                forced = empty > max(bsize * pitch_ratio * 4, g["H"] * 0.15) or (starts_annex and empty > bsize * pitch_ratio * 2)
             writer.ref = ("edge", g["top"], 0)
         writer.write(e, page_break=forced)
         cur_page = getattr(e, "_last_page", e.page)
