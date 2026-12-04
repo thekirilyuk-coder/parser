@@ -27,6 +27,7 @@ from docx.shared import Pt, RGBColor
 from exact import FontInfo, _embed_fonts_into_docx, _fonts, _guess_family, _weight
 
 LIST_MARK = re.compile(r"^(\d{1,3}[.)](\d{1,3}[.)]?)*|[a-zа-я][.)]|[•·▪◦●–—-])$", re.I)
+CLAUSE_NUM = re.compile(r"^\d{1,3}(\.\d{1,3})*\.?\s+\S")
 PAGE_NUM = re.compile(r"^(?:стр\.?\s*|страница\s*|page\s*)?(\d+)(\s*(?:из|of|/)\s*)(\d+)$", re.I)
 
 
@@ -772,6 +773,11 @@ def _merge_paragraph_lines(elements, body_size, left, right):
         gap_ok = gap < max(3.5, first.size * 0.45)
         text_x = (last[1].x0 if len(last) == 2 and _is_mark(last[0]) else last[0].x0) if len(p.lines) == 1 else p.lines[-1][0].x0
         x_ok = abs(first.x0 - text_x) < 3 or (len(p.lines) == 1 and abs(first.x0 - left) < 3 and last[0].x0 > first.x0)
+        # «висячий» отступ: первая строка начинается с номера пункта («6.10. Иные…»),
+        # а продолжение сдвинуто правее — это один абзац, а не два
+        if (not x_ok and len(p.lines) == 1 and len(last) == 1 and 3 < first.x0 - last[0].x0 < 60
+                and CLAUSE_NUM.match(last[0].text)):
+            x_ok = True
         word = first.text.split(" ")[0]
         wrapped = prev_last.x1 + first.size * (0.3 + 0.5 * len(word)) >= right - 2
         if size_ok and gap_ok and x_ok and wrapped and not _is_mark(first):
@@ -1325,15 +1331,20 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     # --- элементы по страницам
     used_rules: set = set()
     all_elems = []
+    text_right = {}      # правый край основного текста каждой страницы
     for p in pages:
         g = geo_of(p["pno"])
         els = _layout_page(p, bsize, g["right"], used_rules)
         # правый край текста именно этой страницы: текст бывает уже, чем на других страницах того же размера
-        p_right = max((c.x1 for c in p["chunks"]), default=g["right"]) + 1
+        # (берём край, на котором заканчивается больше всего строк, — отдельные надписи сбоку его не сдвигают)
+        ends = Counter(round(c.x1) for c in p["chunks"])
+        common = [x for x, n in ends.items() if n >= 3]
+        p_right = (max(common) if common else max((c.x1 for c in p["chunks"]), default=g["right"])) + 1
         if p_right < g["right"] and p_right > g["left"] + 0.85 * (g["right"] - g["left"]):
             m_right = p_right
         else:
             m_right = g["right"]
+        text_right[p["pno"]] = m_right
         els = _merge_paragraph_lines(els, bsize, g["left"], m_right)
         all_elems.append(els)
     for g in geos.values():
@@ -1372,10 +1383,11 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
             if (k == 0 and e.kind == "para" and prev is not None and prev.kind == "para" and prev.page != e.page
                     and same_sec and len(e.lines[0]) == 1 and not _is_mark(e.lines[0][0])
                     and abs(e.lines[0][0].x0 - prev.lines[-1][0].x0) < 3
-                    and prev.lines[-1][-1].x1 >= geo_of(prev.page)["right"] - 6
+                    and prev.lines[-1][-1].x1 >= text_right.get(prev.page, geo_of(prev.page)["right"]) - 6
                     and abs(e.lines[0][0].size - prev.lines[-1][0].size) < 0.6):
                 prev.lines += e.lines
                 prev.split_across = True
+                prev._last_page = e.page      # абзац закончился уже на следующей странице
                 continue
             flat.append(e)
 
