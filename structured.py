@@ -138,6 +138,41 @@ def _extract_rules(page) -> list[Rule]:
     return rules
 
 
+class VLine:
+    """Вертикальная линия (граница колонки таблицы)."""
+
+    def __init__(self, x, y0, y1, width, color):
+        self.x, self.y0, self.y1, self.width, self.color = x, y0, y1, width, color
+
+
+def _extract_vlines(page) -> list[VLine]:
+    out = []
+    for d in page.get_drawings():
+        for it in d["items"]:
+            if it[0] == "l":
+                a, b = it[1], it[2]
+                if abs(a.x - b.x) < 0.8 and abs(a.y - b.y) > 3:
+                    col = d.get("color")
+                    if col and sum(col) / 3 < 0.85:
+                        out.append(VLine((a.x + b.x) / 2, min(a.y, b.y), max(a.y, b.y), d.get("width") or 0.5, col))
+            elif it[0] == "re":
+                r = it[1]
+                fill = d.get("fill")
+                if r.width <= 1.6 and r.height > 3 and fill and sum(fill) / 3 < 0.85:
+                    out.append(VLine((r.x0 + r.x1) / 2, r.y0, r.y1, max(r.width, 0.5), fill))
+    # склеиваем отрезки одной линии (на одном x, касаются по вертикали)
+    out.sort(key=lambda v: (round(v.x), v.y0))
+    merged: list[VLine] = []
+    for v in out:
+        m = merged[-1] if merged else None
+        if m and abs(m.x - v.x) <= 1.0 and v.y0 <= m.y1 + 2.5:
+            m.y1 = max(m.y1, v.y1)
+            m.width = max(m.width, v.width)
+        else:
+            merged.append(v)
+    return merged
+
+
 def _extract_images(page) -> list[Img]:
     out = []
     for info in page.get_image_info():
@@ -150,6 +185,109 @@ def _extract_images(page) -> list[Img]:
         pix = page.get_pixmap(clip=clip, dpi=220, alpha=False)
         out.append(Img((clip.x0, clip.y0, clip.x1, clip.y1), pix.tobytes("png")))
     return out
+
+
+# =============================================================== водяные знаки («ОБРАЗЕЦ» и т.п.)
+class Watermark:
+    """Надпись-подложка: светлая крупная надпись поверх/под текстом страницы.
+
+    В PDF она бывает нарисована контурами букв (векторная фигура) или набрана повёрнутым текстом.
+    В Word переносится картинкой за текстом в колонтитуле — как обычная подложка Word:
+    текст поверх остаётся редактируемым, а пометка стоит на месте на каждой странице раздела.
+    """
+
+    def __init__(self, bbox, png):
+        self.x0, self.y0, self.x1, self.y1 = bbox
+        self.png = png
+
+
+def _is_light(rgb) -> bool:
+    if not rgb:
+        return False
+    lum = sum(rgb[:3]) / 3
+    return 0.45 <= lum <= 0.97
+
+
+def _watermark_drawings(page):
+    W, H = page.rect.width, page.rect.height
+    out = []
+    for d in page.get_drawings():
+        if d["type"] not in ("f", "fs") or not _is_light(d.get("fill")):
+            continue
+        r = d["rect"]
+        if r.width * r.height < 0.03 * W * H or len(d["items"]) < 40:
+            continue
+        if all(it[0] == "re" for it in d["items"]):      # заливка ячеек — не подложка
+            continue
+        out.append(d)
+    return out
+
+
+def _watermark_lines(page, body_size_guess=8.0):
+    """Повёрнутый под углом (не 90°) светлый крупный текст."""
+    out = []
+    for b in page.get_text("dict")["blocks"]:
+        for line in b.get("lines", []):
+            dx, dy = line.get("dir", (1, 0))
+            if abs(dx) > 0.97 or abs(dx) < 0.1:      # горизонтальный или вертикальный — не подложка
+                continue
+            spans = [s for s in line["spans"] if s["text"].strip()]
+            if not spans:
+                continue
+            col = spans[0]["color"]
+            rgb = (((col >> 16) & 255) / 255, ((col >> 8) & 255) / 255, (col & 255) / 255)
+            if _is_light(rgb) and max(s["size"] for s in spans) >= body_size_guess * 2:
+                out.append(line)
+    return out
+
+
+def _extract_watermark(page) -> Watermark | None:
+    import math
+
+    drs = _watermark_drawings(page)
+    lines = _watermark_lines(page)
+    if not drs and not lines:
+        return None
+    W, H = page.rect.width, page.rect.height
+    tmp = pymupdf.open()
+    pg = tmp.new_page(width=W, height=H)
+    box = pymupdf.Rect()
+    for d in drs:
+        sh = pg.new_shape()
+        for it in d["items"]:
+            if it[0] == "l":
+                sh.draw_line(it[1], it[2])
+            elif it[0] == "c":
+                sh.draw_bezier(it[1], it[2], it[3], it[4])
+            elif it[0] == "re":
+                sh.draw_rect(it[1])
+            elif it[0] == "qu":
+                sh.draw_quad(it[1])
+        sh.finish(fill=d["fill"], color=None, even_odd=bool(d.get("even_odd")),
+                  closePath=bool(d.get("closePath")), fill_opacity=d.get("fill_opacity") or 1)
+        sh.commit()
+        box |= d["rect"]
+    for line in lines:
+        dx, dy = line["dir"]
+        ang = math.degrees(math.atan2(-dy, dx))
+        for s in line["spans"]:
+            if not s["text"].strip():
+                continue
+            col = s["color"]
+            rgb = (((col >> 16) & 255) / 255, ((col >> 8) & 255) / 255, (col & 255) / 255)
+            from exact import _FALLBACK_DIR
+            import os
+            ff = os.path.join(_FALLBACK_DIR, "Inter-Medium.otf")
+            o = pymupdf.Point(s["origin"])
+            pg.insert_text(o, s["text"], fontsize=s["size"], fontname="wm",
+                           fontfile=ff if os.path.exists(ff) else None, color=rgb,
+                           morph=(o, pymupdf.Matrix(ang)) if ang else None)
+        box |= pymupdf.Rect(line["bbox"])
+    box = (box + (-2, -2, 2, 2)) & pg.rect
+    if box.is_empty:
+        return None
+    pix = pg.get_pixmap(clip=box, dpi=150, alpha=True)
+    return Watermark((box.x0, box.y0, box.x1, box.y1), pix.tobytes("png"))
 
 
 # =============================================================== колонтитулы
@@ -226,7 +364,7 @@ class Picture:
 
 
 # =============================================================== таблицы с линиями
-def _rule_groups(rules: list[Rule], chunks: list[Chunk], body_size: float):
+def _rule_groups(rules: list[Rule], chunks: list[Chunk], body_size: float, vlines: list[VLine] | None = None):
     wide = [r for r in rules if r.x1 - r.x0 >= 60]
     groups: list[list[Rule]] = []
     for r in wide:
@@ -234,6 +372,12 @@ def _rule_groups(rules: list[Rule], chunks: list[Chunk], body_size: float):
             g = groups[-1]
             gx0, gx1 = min(x.x0 for x in g), max(x.x1 for x in g)
             ov = min(gx1, r.x1) - max(gx0, r.x0)
+            # две линии, соединённые вертикальными линиями по краям, — одна таблица, как бы далеко они ни были
+            linked = sum(1 for v in (vlines or []) if v.y0 <= g[-1].y + 1.5 and v.y1 >= r.y - 1.5
+                         and max(gx0, r.x0) - 4 <= v.x <= min(gx1, r.x1) + 4) >= 2
+            if ov >= 0.5 * min(gx1 - gx0, r.x1 - r.x0) and linked:
+                g.append(r)
+                continue
             if ov >= 0.5 * min(gx1 - gx0, r.x1 - r.x0) and r.y - g[-1].y <= 140:
                 # между линиями не должно быть «чужого» текста (заголовков, текста левее/правее таблицы)
                 between = [c for c in chunks if g[-1].y < c.cy < r.y]
@@ -282,7 +426,8 @@ def _rows_of(chunks):
     return rows
 
 
-def _build_ruled_table(group: list[Rule], chunks: list[Chunk], used: set, page, body_size: float = 9.0) -> Table | None:
+def _build_ruled_table(group: list[Rule], chunks: list[Chunk], used: set, page, body_size: float = 9.0,
+                       vlines: list[VLine] | None = None) -> Table | None:
     gx0, gx1 = min(r.x0 for r in group), max(r.x1 for r in group)
     full = max(r.covered_len(gx0, gx1) for r in group)
     seps = [r for r in group if r.covered_len(gx0, gx1) >= 0.25 * full]
@@ -334,6 +479,12 @@ def _build_ruled_table(group: list[Rule], chunks: list[Chunk], used: set, page, 
             for x in (a, b):
                 if x_left + 6 < x < gx1 - 6:
                     inner.append(x)
+    # вертикальные линии таблицы — самый надёжный признак границ колонок
+    vls = [v for v in (vlines or []) if gx0 - 4 <= v.x <= gx1 + 4
+           and min(v.y1, seps[-1].y) - max(v.y0, boundaries[0]) > 3]
+    for v in vls:
+        if x_left + 6 < v.x < gx1 - 6:
+            inner.append(v.x)
     edges = _cluster(inner, 3.0) if inner else _river_edges(area)
     t = Table(page)
     t.edges = [x_left] + [e for e in edges if x_left + 6 < e < gx1 - 6] + [gx1]
@@ -348,7 +499,12 @@ def _build_ruled_table(group: list[Rule], chunks: list[Chunk], used: set, page, 
     for ri in range(len(boundaries) - 1):
         top_b, bot_b = boundaries[ri], boundaries[ri + 1]
         row = {"top": top_b, "bottom": bot_b, "cells": defaultdict(list), "span": {}, "vmerge": set(),
-               "bottom_border": {}, "top_border": {}}
+               "bottom_border": {}, "top_border": {}, "vborder": {}}
+        ymid = (top_b + bot_b) / 2
+        for ei, ex in enumerate(t.edges):
+            v = next((v for v in vls if abs(v.x - ex) <= 4 and v.y0 - 1 <= ymid <= v.y1 + 1), None)
+            if v is not None:
+                row["vborder"][ei] = v
         for c in area:
             if top_b - 0.5 <= c.cy < bot_b + 0.5 and id(c) not in used:
                 ci = col_of(c.x0 + 1)
@@ -386,7 +542,59 @@ def _build_ruled_table(group: list[Rule], chunks: list[Chunk], used: set, page, 
 
 
 # =============================================================== таблицы без линий (подписи и т.п.)
+def _x_groups(chunks: list[Chunk], min_gap=6.0):
+    """Группы текста, разделённые по горизонтали пустыми промежутками (колонки блока)."""
+    out: list[list[float]] = []
+    for a, b in sorted((c.x0, c.x1) for c in chunks):
+        if out and a - out[-1][1] < min_gap:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _centered_columns(lines: list[list[Chunk]], content_right: float | None):
+    """Блок вида «Покупатель: / ООО … / ФИО … / м.п.» — в каждой колонке строки по центру.
+    Возвращает границы колонок (ячейка симметрична вокруг центра строк) или None."""
+    allc = [c for l in lines for c in l]
+    groups = _x_groups(allc)
+    if len(groups) < 2 or len(lines) < 2:
+        return None
+    for l in lines:          # в каждой строке не больше одного куска на колонку
+        for g0, g1 in groups:
+            if sum(1 for c in l if g0 - 0.5 <= c.x0 <= g1) > 1:
+                return None
+    cells = []
+    any_centered = False
+    for gi, (g0, g1) in enumerate(groups):
+        cs = [c for c in allc if g0 - 0.5 <= c.x0 <= g1]
+        centers = [(c.x0 + c.x1) / 2 for c in cs]
+        mid = statistics.median(centers)
+        if len(cs) >= 2 and all(abs(x - mid) < 3 for x in centers) and len({round(c.x0) for c in cs}) > 1:
+            any_centered = True
+            room_l = g0 - (groups[gi - 1][1] if gi else g0 - 8)
+            room_r = (groups[gi + 1][0] if gi + 1 < len(groups) else g1 + 8) - g1
+            pad = max(0.0, min(8.0, room_l / 2 - 0.5, room_r / 2 - 0.5))
+            half = max(abs(c.x0 - mid) for c in cs + [c for c in cs]) + pad
+            half = max(half, max(abs(c.x1 - mid) for c in cs) + pad)
+            cells.append((mid - half, mid + half))
+        else:
+            cells.append((g0 - 1.5, g1 + 1))
+    if not any_centered:
+        return None
+    edges = [cells[0][0]]
+    for i, (a, b) in enumerate(cells):
+        if i:
+            if a - edges[-1] > 3:
+                edges.append(a)
+        edges.append(b)
+    if content_right and content_right > edges[-1] + 3:
+        edges.append(content_right)
+    return edges
+
+
 def _build_free_table(rows: list[list[Chunk]], short_rules: list[Rule], page, content_right: float | None = None) -> Table:
+    lines0 = [list(r) for r in rows]
     # строки, идущие вплотную друг к другу, — это многострочные ячейки одной строки таблицы
     merged = [list(rows[0])]
     for r in rows[1:]:
@@ -427,6 +635,9 @@ def _build_free_table(rows: list[list[Chunk]], short_rules: list[Rule], page, co
             edges.append(b + 0.5)
     edges = sorted(edges)
     t.edges = [x_left] + edges + [x_right]
+    centered = None if segs else _centered_columns(lines0, content_right)
+    if centered:
+        t.edges = centered
     ncol = len(t.edges) - 1
 
     def col_of(x):
@@ -476,14 +687,15 @@ def _layout_page(page_data, body_size, content_right, used_rules_out):
     used: set = set()
     elements = []
 
-    for g in _rule_groups(rules, chunks, body_size):
-        t = _build_ruled_table(g, chunks, used, page, body_size)
+    for g in _rule_groups(rules, chunks, body_size, page_data.get("vlines")):
+        t = _build_ruled_table(g, chunks, used, page, body_size, page_data.get("vlines"))
         if t and t.rows:
             elements.append(t)
             for r in g:
                 used_rules_out.add(id(r))
 
     rest = [c for c in chunks if id(c) not in used]
+    page_left = min((c.x0 for c in chunks), default=0.0)
     free_rules = [r for r in rules if id(r) not in used_rules_out]
     rows = _rows_of(rest)
 
@@ -508,7 +720,9 @@ def _layout_page(page_data, body_size, content_right, used_rules_out):
                 nr = rows[j]
                 gap = min(c.y0 for c in nr) - max(c.y1 for c in block[-1])
                 nmulti = len(nr) >= 2 and not (len(nr) == 2 and _is_mark(nr[0]))
-                aligned = nmulti or (len(nr) == 1 and nr[0].x0 > min(c.x0 for c in block[0]) + 20)
+                # одиночная строка по центру страницы («ФОРМА СОГЛАСОВАНА») — заголовок, а не часть блока
+                centered = len(nr) == 1 and abs((nr[0].x0 + nr[0].x1) / 2 - (page_left + content_right) / 2) < 10
+                aligned = nmulti or (len(nr) == 1 and nr[0].x0 > min(c.x0 for c in block[0]) + 20 and not centered)
                 if aligned and gap < 70:
                     block.append(nr)
                     j += 1
@@ -796,6 +1010,11 @@ def _write_table(container, t: Table, fonts, base, geo, line_pitch_for):
                 borders.append(_border_xml("top", rd["top_border"][next(k for k in range(ci, ci + span) if k in rd["top_border"])]))
             if any(k in rd["bottom_border"] for k in range(ci, ci + span)):
                 borders.append(_border_xml("bottom", rd["bottom_border"][next(k for k in range(ci, ci + span) if k in rd["bottom_border"])]))
+            vb = rd.get("vborder", {})
+            if ci in vb:
+                borders.append(_border_xml("left", vb[ci]))
+            if ci + span in vb:
+                borders.append(_border_xml("right", vb[ci + span]))
             tcPr = tc.get_or_add_tcPr()
             if borders:
                 tcPr.append(parse_xml(f'<w:tcBorders {nsdecls("w")}>{"".join(borders)}</w:tcBorders>'))
@@ -985,8 +1204,33 @@ class _FlowWriter:
 
 
 # =============================================================== главное
+def _anchor_picture(run, png: bytes, x, y, w, h, uid: int):
+    """Картинка за текстом с привязкой к странице (так Word хранит подложку)."""
+    run.add_picture(io.BytesIO(png), width=Pt(w), height=Pt(h))
+    inline = run._r.find(".//" + qn("wp:inline"))
+    graphic = inline.find(qn("a:graphic"))
+    emu = lambda v: int(round(v * 12700))
+    anchor = parse_xml(
+        f'<wp:anchor {nsdecls("wp", "a", "pic", "r")} distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+        f'relativeHeight="0" behindDoc="1" locked="1" layoutInCell="1" allowOverlap="1">'
+        f'<wp:simplePos x="0" y="0"/>'
+        f'<wp:positionH relativeFrom="page"><wp:posOffset>{emu(x)}</wp:posOffset></wp:positionH>'
+        f'<wp:positionV relativeFrom="page"><wp:posOffset>{emu(y)}</wp:posOffset></wp:positionV>'
+        f'<wp:extent cx="{emu(w)}" cy="{emu(h)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
+        f'<wp:docPr id="{uid}" name="Подложка {uid}"/><wp:cNvGraphicFramePr/></wp:anchor>')
+    anchor.append(graphic)
+    inline.getparent().replace(inline, anchor)
+
+
+def _size_key(p):
+    return (round(p["rect"].width), round(p["rect"].height))
+
+
 def convert_structured(pdf_path: str, docx_path: str, password: str | None = None,
                        start: int = 0, end: int | None = None, embed_fonts: bool = True) -> None:
+    import hashlib
+    from docx.enum.section import WD_ORIENT, WD_SECTION
+
     src = pymupdf.open(pdf_path)
     if src.needs_pass:
         if not password or not src.authenticate(password):
@@ -997,22 +1241,26 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     pages = []
     for pno in pnos:
         pg = src[pno]
+        wm = _extract_watermark(pg)
         pages.append({"pno": pno, "rect": pg.rect, "chunks": _extract_chunks(pg),
-                      "rules": _extract_rules(pg), "images": _extract_images(pg)})
+                      "rules": _extract_rules(pg), "vlines": _extract_vlines(pg), "images": _extract_images(pg), "wm": wm,
+                      "wm_sig": hashlib.md5(wm.png).hexdigest() if wm else None})
+    page_by_no = {p["pno"]: p for p in pages}
     W, H = pages[0]["rect"].width, pages[0]["rect"].height
 
     # --- колонтитулы
     rep_c, rep_r = _find_repeated(pages)
     footer_top, header_bot = H, 0.0
     for p in pages:
+        ph = p["rect"].height
         for c in p["chunks"]:
             if (_norm(c.text), round(c.y0), round(c.x0 / 3)) in rep_c:
-                if c.y0 > H * 0.6:
+                if c.y0 > ph * 0.6:
                     footer_top = min(footer_top, c.y0)
-                elif c.y1 < H * 0.25:
+                elif c.y1 < ph * 0.25:
                     header_bot = max(header_bot, c.y1)
         for r in p["rules"]:
-            if (round(r.y), round(r.x0), round(r.x1)) in rep_r and r.y > H * 0.6:
+            if (round(r.y), round(r.x0), round(r.x1)) in rep_r and r.y > ph * 0.6:
                 footer_top = min(footer_top, r.y - 2)
     footer_items, header_items = None, None
     for p in pages:
@@ -1027,7 +1275,7 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
         p["rules"] = [r for r in p["rules"] if r.y < footer_top - 0.5 and not (header_bot and r.y <= header_bot + 2)]
         p["images"] = [im for im in p["images"] if im.y0 < footer_top]
 
-    # --- основной стиль текста и поля страницы
+    # --- основной стиль текста
     allc = [c for p in pages for c in p["chunks"]]
     if not allc:
         raise ValueError("В PDF не найден текст (возможно, это скан)")
@@ -1039,11 +1287,21 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     binfo = fonts.get(bfont) or FontInfo(_guess_family(bfont))
     base = {"family": binfo.family, "size": bsize, "color": bcolor}
 
-    left = max(18.0, min(min(c.x0 for c in allc), min((im.x0 for p in pages for im in p["images"]), default=W)) - 0.5)
-    wide_rules = [r.x1 for p in pages for r in p["rules"]]
-    right = min(W - 18.0, max(max(c.x1 for c in allc), max(wide_rules, default=0)) + 1)
-    top = max(14.0, min(min(c.y0 for c in allc), min((im.y0 for p in pages for im in p["images"]), default=H)) - 1)
-    geo = {"left": left, "right": right}
+    # --- поля страницы: отдельно для каждого размера/ориентации страниц (книжные и альбомные листы)
+    geos = {}
+    for key in dict.fromkeys(_size_key(p) for p in pages):
+        grp = [p for p in pages if _size_key(p) == key]
+        pw, ph = grp[0]["rect"].width, grp[0]["rect"].height
+        gc = [c for p in grp for c in p["chunks"]] or allc
+        gim = [im for p in grp for im in p["images"]]
+        g_left = max(18.0, min(min(c.x0 for c in gc), min((im.x0 for im in gim), default=pw)) - 0.5)
+        g_rules = [r.x1 for p in grp for r in p["rules"]]
+        g_right = min(pw - 18.0, max(max(c.x1 for c in gc), max(g_rules, default=0)) + 1)
+        g_top = max(14.0, min(min(c.y0 for c in gc), min((im.y0 for im in gim), default=ph)) - 1)
+        geos[key] = {"left": g_left, "right": g_right, "top": g_top, "W": pw, "H": ph}
+
+    def geo_of(pno):
+        return geos[_size_key(page_by_no[pno])]
 
     # типичный межстрочный интервал (база-база) относительно размера шрифта
     ratios = []
@@ -1068,17 +1326,33 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     used_rules: set = set()
     all_elems = []
     for p in pages:
-        els = _layout_page(p, bsize, right, used_rules)
-        els = _merge_paragraph_lines(els, bsize, left, right)
+        g = geo_of(p["pno"])
+        els = _layout_page(p, bsize, g["right"], used_rules)
+        # правый край текста именно этой страницы: текст бывает уже, чем на других страницах того же размера
+        p_right = max((c.x1 for c in p["chunks"]), default=g["right"]) + 1
+        if p_right < g["right"] and p_right > g["left"] + 0.85 * (g["right"] - g["left"]):
+            m_right = p_right
+        else:
+            m_right = g["right"]
+        els = _merge_paragraph_lines(els, bsize, g["left"], m_right)
         all_elems.append(els)
+    for g in geos.values():
+        g["bottom"] = max((max((e.y1 for e in els), default=g["top"]) for p, els in zip(pages, all_elems)
+                           if geo_of(p["pno"]) is g), default=g["top"])
+
+    # раздел Word = подряд идущие страницы одного размера с одинаковой подложкой
+    def sec_key(pno):
+        p = page_by_no[pno]
+        return (_size_key(p), p["wm_sig"])
 
     # таблица, продолжающаяся на следующей странице → одна таблица с повторяющейся шапкой
     flat = []
     for pi, els in enumerate(all_elems):
         for k, e in enumerate(els):
             prev = flat[-1] if flat else None
+            same_sec = prev is not None and sec_key(getattr(prev, "_last_page", prev.page)) == sec_key(e.page)
             if (k == 0 and e.kind == "table" and prev is not None and prev.kind == "table" and prev.page != e.page
-                    and len(prev.edges) == len(e.edges)
+                    and same_sec and len(prev.edges) == len(e.edges)
                     and all(abs(a - b) < 3 for a, b in zip(prev.edges, e.edges))):
                 head_txt = [" ".join(c.text for cs in r["cells"].values() for c in cs) for r in prev.rows[:4]]
                 drop = 0
@@ -1096,9 +1370,10 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
                 continue
             # абзац, продолжающийся на следующей странице
             if (k == 0 and e.kind == "para" and prev is not None and prev.kind == "para" and prev.page != e.page
-                    and len(e.lines[0]) == 1 and not _is_mark(e.lines[0][0])
+                    and same_sec and len(e.lines[0]) == 1 and not _is_mark(e.lines[0][0])
                     and abs(e.lines[0][0].x0 - prev.lines[-1][0].x0) < 3
-                    and prev.lines[-1][-1].x1 >= right - 6 and abs(e.lines[0][0].size - prev.lines[-1][0].size) < 0.6):
+                    and prev.lines[-1][-1].x1 >= geo_of(prev.page)["right"] - 6
+                    and abs(e.lines[0][0].size - prev.lines[-1][0].size) < 0.6):
                 prev.lines += e.lines
                 prev.split_across = True
                 continue
@@ -1110,15 +1385,20 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     for el in list(body):
         if el.tag != qn("w:sectPr"):
             body.remove(el)
-    sec = doc.sections[0]
-    sec.page_width, sec.page_height = Pt(W), Pt(H)
-    sec.left_margin, sec.right_margin = Pt(left), Pt(W - right)
-    sec.top_margin = Pt(top)
-    # низ текста — там же, где самый низкий текст в PDF (с небольшим запасом), чтобы страницы заканчивались так же
-    body_bottom = max(max((e.y1 for e in els), default=top) for els in all_elems)
-    sec.bottom_margin = Pt(max(10.0, H - body_bottom - 3.5))
-    sec.header_distance = Pt(max(10, top * 0.5))
-    sec.footer_distance = Pt(10)
+
+    def setup_section(sec, g):
+        sec.orientation = WD_ORIENT.LANDSCAPE if g["W"] > g["H"] else WD_ORIENT.PORTRAIT
+        sec.page_width, sec.page_height = Pt(g["W"]), Pt(g["H"])
+        sec.left_margin, sec.right_margin = Pt(g["left"]), Pt(g["W"] - g["right"])
+        sec.top_margin = Pt(g["top"])
+        # низ текста — там же, где самый низкий текст в PDF (с небольшим запасом), чтобы страницы заканчивались так же
+        sec.bottom_margin = Pt(max(10.0, g["H"] - g["bottom"] - 3.5))
+        sec.header_distance = Pt(max(10, g["top"] * 0.5))
+        sec.footer_distance = Pt(10)
+
+    first_key = sec_key(pages[0]["pno"])
+    setup_section(doc.sections[0], geo_of(pages[0]["pno"]))
+    sections = [(doc.sections[0], first_key, pages[0]["pno"])]
 
     # стили: «Обычный» = основной текст документа
     st = doc.styles["Normal"]
@@ -1136,33 +1416,51 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     page_bottom_limit = footer_top if footer_items else H - 30
     page_last_bottom = {}
     for p, els in zip(pages, all_elems):
-        page_last_bottom[p["pno"]] = max((e.y1 for e in els), default=top)
+        page_last_bottom[p["pno"]] = max((e.y1 for e in els), default=geo_of(p["pno"])["top"])
 
-    writer = _FlowWriter(doc, fonts, base, geo, line_pitch_for)
-    writer.ref = ("edge", top, 0)
+    g0 = geo_of(pages[0]["pno"])
+    writer = _FlowWriter(doc, fonts, base, g0, line_pitch_for)
+    writer.ref = ("edge", g0["top"], 0)
     cur_page = pages[0]["pno"]
     for e in flat:
         forced = False
         if e.page != cur_page:
-            # новая страница PDF: если предыдущая закончилась заметно раньше низа — разрыв страницы
-            forced = page_bottom_limit - page_last_bottom.get(cur_page, top) > bsize * pitch_ratio * 4
-            writer.ref = ("edge", top, 0)
+            g = geo_of(e.page)
+            if sec_key(e.page) != sec_key(cur_page):
+                # другой размер страницы или другая подложка → новый раздел Word с новой страницы
+                if writer.last != "para":
+                    _spacer(doc, 1)      # разрыв раздела не должен стоять сразу после таблицы
+                sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                brk = doc.element.body.findall(qn("w:p"))[-1]
+                ppr = brk.get_or_add_pPr()
+                ppr.append(parse_xml(f'<w:spacing {nsdecls("w")} w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>'))
+                ppr.append(parse_xml(f'<w:rPr {nsdecls("w")}><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>'))
+                setup_section(sec, g)
+                sections.append((sec, sec_key(e.page), e.page))
+                writer.geo = g
+                writer.last, writer.last_par = None, None
+            else:
+                # новая страница PDF: если предыдущая закончилась заметно раньше низа — разрыв страницы
+                limit = page_bottom_limit if page_bottom_limit < g["H"] else g["H"] - 30
+                forced = limit - page_last_bottom.get(cur_page, g["top"]) > bsize * pitch_ratio * 4
+            writer.ref = ("edge", g["top"], 0)
         writer.write(e, page_break=forced)
         cur_page = getattr(e, "_last_page", e.page)
     writer.finish()
 
     # --- колонтитулы
-    def build_hf(container, items, is_footer):
-        chs, rls, p = items
+    def build_hf(container, items, geo, extra_png=None):
         for par in list(container.paragraphs):
             par._p.getparent().remove(par._p)
-        chs = _join_page_numbers(chs)
-        pn = [c for c in chs if PAGE_NUM.match(c.text.strip())]
-        fake = {"pno": p["pno"], "chunks": [c for c in chs if c not in pn], "rules": rls, "images": []}
-        used = set()
-        els = _layout_page(fake, bsize, right, used)
-        els = _merge_paragraph_lines(els, bsize, left, right)
-        els = sorted(els + [Para([[c]], p["pno"]) for c in pn], key=lambda e: e.y0)
+        els = []
+        if items:
+            chs, rls, p = items
+            chs = _join_page_numbers(chs)
+            pn = [c for c in chs if PAGE_NUM.match(c.text.strip())]
+            fake = {"pno": p["pno"], "chunks": [c for c in chs if c not in pn], "rules": rls, "images": []}
+            els = _layout_page(fake, bsize, geo["right"], set())
+            els = _merge_paragraph_lines(els, bsize, geo["left"], geo["right"])
+            els = sorted(els + [Para([[c]], p["pno"]) for c in pn], key=lambda e: e.y0)
         w = _FlowWriter(container, fonts, base, geo, line_pitch_for)
         w.ref = ("edge", min((e.y0 for e in els), default=0) - 1, 0)
         for e in els:
@@ -1179,14 +1477,46 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
                 _add_page_field(par, "PAGE", s0, fonts, base)
                 _set_run(par.add_run(m.group(2)), s0, fonts, base)
                 _add_page_field(par, "NUMPAGES", s0, fonts, base)
-        w.finish()
-        return max((e.y1 for e in els), default=H - 20)
+        if not els:
+            sp = _spacer(container, 1)
+        else:
+            w.finish()
+        if extra_png is not None:
+            pars = container.paragraphs
+            _anchor_picture(pars[0].add_run(), *extra_png)
+        return max((e.y1 for e in els), default=geo["H"] - 20)
 
-    if footer_items:
-        fb = build_hf(sec.footer, footer_items, True)
-        sec.footer_distance = Pt(max(4, H - fb - 2))
-    if header_items:
-        build_hf(sec.header, header_items, False)
+    # python-docx при добавлении раздела «переносит» объект раздела на последний — берём разделы заново
+    sections = [(sec, key, pno) for sec, (_, key, pno) in zip(doc.sections, sections)]
+
+    # подвал: свой для каждого размера страницы (книжный/альбомный), иначе наследуется от прошлого раздела
+    prev_size = None
+    for sec, key, pno in sections:
+        g = geo_of(pno)
+        if key[0] != prev_size and (footer_items or prev_size is not None):
+            if prev_size is not None:
+                sec.footer.is_linked_to_previous = False
+            items = footer_items if footer_items and footer_items[2]["rect"].height <= g["H"] + 1 else None
+            fb = build_hf(sec.footer, items, g)
+            if items:
+                sec.footer_distance = Pt(max(4, g["H"] - fb - 2))
+        prev_size = key[0]
+
+    # шапка + подложка: свои для каждого раздела, если отличается размер или подложка
+    prev = None
+    wm_id = 5000
+    for sec, key, pno in sections:
+        if key != prev and (header_items or key[1] or prev is not None):
+            if prev is not None:
+                sec.header.is_linked_to_previous = False
+            g = geo_of(pno)
+            wm = page_by_no[pno]["wm"]
+            extra = None
+            if wm is not None:
+                wm_id += 1
+                extra = (wm.png, wm.x0, wm.y0, wm.x1 - wm.x0, wm.y1 - wm.y0, wm_id)
+            build_hf(sec.header, header_items, g, extra)
+        prev = key
 
     doc.core_properties.author = ""
     doc.core_properties.comments = "Сконвертировано из PDF"

@@ -13,7 +13,7 @@ const WHEELS = [
 const PY_FILES = ["structured.py", "exact.py", "ooxml_order.py"];
 const FONT_FILES = ["fonts/Inter-Regular.otf", "fonts/Inter-Medium.otf", "fonts/Inter-Bold.otf"];
 
-const WORKER_VERSION = "6";   // должен совпадать с VERSION в index.html
+const WORKER_VERSION = "7";   // должен совпадать с VERSION в index.html
 const say = (type, data = {}) => self.postMessage({ type, workerVersion: WORKER_VERSION, ...data });
 
 let ready = null;
