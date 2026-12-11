@@ -1256,6 +1256,17 @@ def _starts_new_page(e) -> bool:
     return bool(NEW_PAGE_HEAD.match(text))
 
 
+class TemplateEl:
+    """Место в документе, куда вставляется готовая страница-образец из templates/."""
+    kind = "template"
+
+    def __init__(self, first_page, tpl, vals, npages):
+        self.page, self._last_page = first_page, first_page + npages - 1
+        self.tpl, self.vals = tpl, vals
+        self.y0 = self.y1 = 0.0
+        self.lines = [[]]
+
+
 def _size_key(p):
     return (round(p["rect"].width), round(p["rect"].height))
 
@@ -1281,6 +1292,14 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
                       "wm_sig": hashlib.md5(wm.png).hexdigest() if wm else None})
     page_by_no = {p["pno"]: p for p in pages}
     W, H = pages[0]["rect"].width, pages[0]["rect"].height
+
+    # страницы-образцы («ОБРАЗЕЦ»), для которых есть готовый шаблон: их не переводим, а вставляем шаблон
+    import templates_engine as TE
+    try:
+        tgroups = TE.find_template_groups(src, pnos, {p["pno"]: p["wm"] is not None for p in pages})
+    except Exception:          # шаблоны — улучшение, а не обязательная часть: при сбое переводим как обычно
+        tgroups = {}
+    tpl_page = {first + k: first for first, (_, _, n) in tgroups.items() for k in range(n)}
 
     # --- колонтитулы
     rep_c, rep_r = _find_repeated(pages)
@@ -1373,6 +1392,10 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     text_right = {}      # правый край основного текста каждой страницы
     for p in pages:
         g = geo_of(p["pno"])
+        if p["pno"] in tpl_page:
+            first = tpl_page[p["pno"]]
+            all_elems.append([TemplateEl(first, *tgroups[first])] if p["pno"] == first else [])
+            continue
         els = _layout_page(p, bsize, g["right"], used_rules)
         # правый край текста именно этой страницы: текст бывает уже, чем на других страницах того же размера
         # (берём край, на котором заканчивается больше всего строк, — отдельные надписи сбоку его не сдвигают)
@@ -1389,12 +1412,15 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
         els = _merge_paragraph_lines(els, bsize, g["left"], m_right)
         all_elems.append(els)
     for g in geos.values():
-        g["bottom"] = max((max((e.y1 for e in els), default=g["top"]) for p, els in zip(pages, all_elems)
+        g["bottom"] = max((max((e.y1 for e in els if e.kind != "template"), default=g["top"])
+                           for p, els in zip(pages, all_elems)
                            if geo_of(p["pno"]) is g), default=g["top"])
 
     # раздел Word = подряд идущие страницы одного размера с одинаковой подложкой
     def sec_key(pno):
         p = page_by_no[pno]
+        if pno in tpl_page:                    # готовый шаблон — всегда свой раздел
+            return (_size_key(p), "tpl:%d" % tpl_page[pno])
         return (_size_key(p), p["wm_sig"])
 
     # таблица, продолжающаяся на следующей странице → одна таблица с повторяющейся шапкой
@@ -1477,12 +1503,58 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     for p, els in zip(pages, all_elems):
         page_last_bottom[p["pno"]] = max((e.y1 for e in els), default=geo_of(p["pno"])["top"])
 
+    def new_section(g=None):
+        """Новый раздел Word с новой страницы."""
+        if writer.last == "template":
+            # шаблон кончается крошечным абзацем — разрыв раздела ставим в него, иначе после
+            # полностью заполненной страницы шаблона появилась бы пустая страница
+            from docx.section import Section
+            body = doc.element.body
+            last = body[-2] if len(body) >= 2 else None
+            if last is not None and last.tag == qn("w:p"):
+                sentinel = body.sectPr
+                last.set_sectPr(sentinel.clone())
+                for ref in sentinel.xpath("w:headerReference|w:footerReference"):
+                    sentinel.remove(ref)
+                sec = Section(sentinel, doc.part)
+                sec.start_type = WD_SECTION.NEW_PAGE
+                if g is not None:
+                    setup_section(sec, g)
+                return sec
+        if writer.last != "para":
+            _spacer(doc, 1)      # разрыв раздела не должен стоять сразу после таблицы
+        sec = doc.add_section(WD_SECTION.NEW_PAGE)
+        brk = doc.element.body.findall(qn("w:p"))[-1]
+        ppr = brk.get_or_add_pPr()
+        ppr.append(parse_xml(f'<w:spacing {nsdecls("w")} w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>'))
+        ppr.append(parse_xml(f'<w:rPr {nsdecls("w")}><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>'))
+        if g is not None:
+            setup_section(sec, g)
+        return sec
+
+    template_docs = {}
     g0 = geo_of(pages[0]["pno"])
     writer = _FlowWriter(doc, fonts, base, g0, line_pitch_for)
     writer.ref = ("edge", g0["top"], 0)
     cur_page = pages[0]["pno"]
     for e in flat:
         forced = False
+        if e.kind == "template":
+            # готовая страница-образец: свой раздел с размером, полями и подложкой из шаблона
+            tdoc = TE.open_template(e.tpl)
+            body_empty = not any(el.tag in (qn("w:p"), qn("w:tbl")) for el in doc.element.body)
+            if body_empty:
+                sec = doc.sections[0]
+                sections[0] = (sec, sec_key(e.page), e.page)
+            else:
+                sec = new_section()
+                sections.append((sec, sec_key(e.page), e.page))
+            TE.apply_section(sec, tdoc)
+            TE.insert_body(doc, tdoc, e.vals)
+            template_docs[e.page] = tdoc
+            writer.last, writer.last_par = "template", None
+            cur_page = e._last_page
+            continue
         if e.page == cur_page and writer.last is not None and _starts_new_page(e):
             forced = True
             writer.ref = ("edge", geo_of(e.page)["top"], 0)
@@ -1490,14 +1562,7 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
             g = geo_of(e.page)
             if sec_key(e.page) != sec_key(cur_page):
                 # другой размер страницы или другая подложка → новый раздел Word с новой страницы
-                if writer.last != "para":
-                    _spacer(doc, 1)      # разрыв раздела не должен стоять сразу после таблицы
-                sec = doc.add_section(WD_SECTION.NEW_PAGE)
-                brk = doc.element.body.findall(qn("w:p"))[-1]
-                ppr = brk.get_or_add_pPr()
-                ppr.append(parse_xml(f'<w:spacing {nsdecls("w")} w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>'))
-                ppr.append(parse_xml(f'<w:rPr {nsdecls("w")}><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>'))
-                setup_section(sec, g)
+                sec = new_section(g)
                 sections.append((sec, sec_key(e.page), e.page))
                 writer.geo = g
                 writer.last, writer.last_par = None, None
@@ -1563,10 +1628,30 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
     # python-docx при добавлении раздела «переносит» объект раздела на последний — берём разделы заново
     sections = [(sec, key, pno) for sec, (_, key, pno) in zip(doc.sections, sections)]
 
+    def simple_page_footer(sec):
+        """Номер страницы «N/M» в правом нижнем углу — для страниц-шаблонов (у них свои поля страницы)."""
+        s0 = None
+        if footer_items:
+            s0 = next((c.spans[0] for c in footer_items[0] if PAGE_NUM.match(c.text.strip())), None)
+        s0 = s0 or {"font": bfont, "size": 8.0, "color": 0, "flags": 0, "text": ""}
+        sec.footer.is_linked_to_previous = False
+        ftr = sec.footer
+        for par in list(ftr.paragraphs):
+            par._p.getparent().remove(par._p)
+        par = ftr.add_paragraph()
+        par.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        _add_page_field(par, "PAGE", s0, fonts, base)
+        _set_run(par.add_run("/"), s0, fonts, base)
+        _add_page_field(par, "NUMPAGES", s0, fonts, base)
+
     # подвал: свой для каждого размера страницы (книжный/альбомный), иначе наследуется от прошлого раздела
     prev_size = None
     for sec, key, pno in sections:
         g = geo_of(pno)
+        if isinstance(key[1], str) and key[1].startswith("tpl:"):
+            simple_page_footer(sec)
+            prev_size = "tpl"           # следующему разделу — снова свой подвал
+            continue
         if key[0] != prev_size and (footer_items or prev_size is not None):
             if prev_size is not None:
                 sec.footer.is_linked_to_previous = False
@@ -1583,6 +1668,10 @@ def convert_structured(pdf_path: str, docx_path: str, password: str | None = Non
         if key != prev and (header_items or key[1] or prev is not None):
             if prev is not None:
                 sec.header.is_linked_to_previous = False
+            if isinstance(key[1], str) and key[1].startswith("tpl:"):
+                wm_id = TE.copy_header(sec, template_docs[pno], wm_id + 1)     # подложка из шаблона
+                prev = key
+                continue
             g = geo_of(pno)
             wm = page_by_no[pno]["wm"]
             extra = None

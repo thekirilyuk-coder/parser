@@ -10,10 +10,10 @@ const WHEELS = [
   "wheels/pymupdf-1.28.2-cp313-abi3-pyemscripten_2025_0_wasm32.whl",
   "wheels/python_docx-1.2.0-py3-none-any.whl",
 ].map((w) => new URL(w, BASE).href);
-const PY_FILES = ["structured.py", "exact.py", "ooxml_order.py"];
+const PY_FILES = ["structured.py", "exact.py", "ooxml_order.py", "templates_engine.py"];
 const FONT_FILES = ["fonts/Inter-Regular.otf", "fonts/Inter-Medium.otf", "fonts/Inter-Bold.otf"];
 
-const WORKER_VERSION = "8";   // должен совпадать с VERSION в index.html
+const WORKER_VERSION = "9";   // должен совпадать с VERSION в index.html
 const say = (type, data = {}) => self.postMessage({ type, workerVersion: WORKER_VERSION, ...data });
 
 let ready = null;
@@ -31,6 +31,18 @@ async function init() {
   for (const f of PY_FILES) {
     const code = await (await fetch(new URL(f + "?v=" + VERSION, BASE), { cache: "no-cache" })).text();
     py.FS.writeFile("/home/pyodide/" + f, code);
+  }
+  // готовые страницы-образцы (шаблоны Word) — см. templates/templates.json
+  py.FS.mkdirTree("/home/pyodide/templates");
+  try {
+    const idx = await (await fetch(new URL("templates/templates.json?v=" + VERSION, BASE), { cache: "no-cache" })).text();
+    py.FS.writeFile("/home/pyodide/templates/templates.json", idx);
+    for (const t of JSON.parse(idx)) {
+      const buf = new Uint8Array(await (await fetch(new URL("templates/" + t.file + "?v=" + VERSION, BASE))).arrayBuffer());
+      py.FS.writeFile("/home/pyodide/templates/" + t.file, buf);
+    }
+  } catch (e) {
+    // без шаблонов конвертер всё равно работает — просто переводит эти страницы как обычно
   }
   py.FS.mkdirTree("/home/pyodide/fonts");
   for (const f of FONT_FILES) {
